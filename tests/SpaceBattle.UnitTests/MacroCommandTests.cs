@@ -13,7 +13,7 @@ public class MacroCommandTests
         Exception failure = rejectsMovement
             ? new OutsideBattlefieldException()
             : new InvalidOperationException("The second command failed.");
-        ICommand macro = new MacroCommand(ship,
+        ICommand macro = new MacroCommand(ship.Item,
             new StubCommand(() =>
             {
                 ship.Position = new Vector2D(2, 3);

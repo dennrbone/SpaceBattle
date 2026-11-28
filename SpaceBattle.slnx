@@ -5,4 +5,7 @@
   <Folder Name="/tests/">
     <Project Path="tests/SpaceBattle.UnitTests/SpaceBattle.UnitTests.csproj" />
   </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/SpaceBattle.AdapterGenerator/SpaceBattle.AdapterGenerator.csproj" />
+  </Folder>
 </Solution>

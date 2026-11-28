@@ -1,22 +1,106 @@
+using System.Text.Json;
+
 namespace SpaceBattle.Core;
 
 internal sealed class BattleScope
 {
-    private readonly Dictionary<string, Func<Ship, ICommand>> commands = new(StringComparer.Ordinal);
+    internal delegate object Factory(BattleScope scope, object[] args);
 
-    public BattleScope(Battlefield field, int? movementFuelCost)
+    private static readonly BattleScope shared = CreateShared();
+    private readonly Dictionary<string, Factory> factories = new(StringComparer.Ordinal);
+    private readonly BattleScope? parent;
+
+    private BattleScope()
     {
-        if (movementFuelCost is int cost)
-        {
-            ArgumentOutOfRangeException.ThrowIfNegative(cost, nameof(movementFuelCost));
-            commands.Add("Movement", ship => new MacroCommand(ship,
-                new CheckFuel(ship, cost), new BurnFuel(ship, cost), new Move(ship, field)));
-        }
-        else
-        {
-            commands.Add("Movement", ship => new Move(ship, field));
-        }
     }
 
-    public ICommand Resolve(string key, Ship ship) => commands[key](ship);
+    public BattleScope(Battlefield field, int? movementFuelCost, string? movementJson = null)
+    {
+        parent = shared;
+        var cost = movementFuelCost.GetValueOrDefault();
+        ArgumentOutOfRangeException.ThrowIfNegative(cost, nameof(movementFuelCost));
+
+        var json = movementJson ?? ReadDefaultMovement(movementFuelCost.HasValue);
+        var operations = LoadMovement(json, movementFuelCost);
+        Register("Battlefield", (_, _) => field);
+        Register("Movement.FuelCost", (_, _) => cost);
+        Register("Movement.config", (_, _) => operations);
+    }
+
+    public T Resolve<T>(string key, params object[] args) => (T)FindFactory(key)(this, args);
+
+    internal void Register(string key, Factory factory) =>
+        Resolve<ICommand>("Ioc.Register", key, factory).Execute();
+
+    private Factory FindFactory(string key)
+    {
+        if (factories.TryGetValue(key, out var factory))
+            return factory;
+
+        return parent?.FindFactory(key) ?? throw new KeyNotFoundException($"IoC key '{key}' is not registered.");
+    }
+
+    private static BattleScope CreateShared()
+    {
+        var scope = new BattleScope();
+        scope.factories.Add("Ioc.Register", (active, args) =>
+            new ActionCommand(() => active.factories.Add((string)args[0], (Factory)args[1])));
+
+        MovingObjectAdapterFactory.Register(scope);
+        scope.Register("IMovingObject.Velocity", (_, args) => Ship.CalculateVelocity((IGameItem)args[0]));
+        scope.Register("Commands.Move", (active, args) =>
+        {
+            var factory = active.Resolve<IMovingObjectAdapterFactory>("IMovingObject.AdapterFactory");
+            return new Move(factory.Create((IGameItem)args[0]), active.Resolve<Battlefield>("Battlefield"));
+        });
+        scope.Register("Commands.CheckFuel", (active, args) =>
+            new CheckFuel((IGameItem)args[0], active.Resolve<int>("Movement.FuelCost")));
+        scope.Register("Commands.BurnFuel", (active, args) =>
+            new BurnFuel((IGameItem)args[0], active.Resolve<int>("Movement.FuelCost")));
+
+        scope.Register("MacroCommand", (active, args) =>
+        {
+            var item = (IGameItem)args[0];
+            var operations = active.Resolve<string[]>($"{args[1]}.config");
+            var commands = operations.Select(key => active.Resolve<ICommand>(key, item)).ToArray();
+            return new MacroCommand(item, commands);
+        });
+        scope.Register("Movement", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "Movement"));
+        return scope;
+    }
+
+    private static string ReadDefaultMovement(bool withFuel)
+    {
+        var name = withFuel ? "MovementWithFuel" : "Movement";
+        using var stream = typeof(BattleScope).Assembly.GetManifestResourceStream($"SpaceBattle.Core.Rules.{name}.json")!;
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+    private static string[] LoadMovement(string json, int? fuelCost)
+    {
+        string[] operations;
+        try
+        {
+            operations = JsonSerializer.Deserialize<string[]>(json) ?? [];
+        }
+        catch (JsonException error)
+        {
+            throw new FormatException($"Movement must be a JSON array of operation keys. {error.Message}", error);
+        }
+
+        foreach (var key in operations)
+        {
+            if (key is null || !key.StartsWith("Commands.", StringComparison.Ordinal) || !shared.factories.ContainsKey(key))
+                throw new FormatException($"Movement contains unknown operation '{key ?? "null"}'.");
+        }
+
+        if (operations.Count(key => key == "Commands.Move") != 1)
+            throw new FormatException("Movement must contain exactly one 'Commands.Move' operation.");
+
+        if (fuelCost is null && operations.Any(key => key is "Commands.CheckFuel" or "Commands.BurnFuel"))
+            throw new FormatException("Movement requires a fuel cost when using fuel operations.");
+
+        return operations;
+    }
 }
