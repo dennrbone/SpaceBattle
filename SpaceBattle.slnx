@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/SpaceBattle.Core/SpaceBattle.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SpaceBattle.UnitTests/SpaceBattle.UnitTests.csproj" />
+  </Folder>
+</Solution>

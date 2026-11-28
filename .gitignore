@@ -1,0 +1,17 @@
+# Сборка .NET
+bin/
+obj/
+
+# Результаты тестов и покрытие
+TestResults/
+*.trx
+*.coverage
+*.coveragexml
+coverage/
+coverage*.xml
+
+# Локальные файлы macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
