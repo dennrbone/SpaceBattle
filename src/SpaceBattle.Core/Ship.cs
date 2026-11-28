@@ -24,6 +24,8 @@ public sealed class Ship
         IsTanker = isTanker;
         Item.SetValue(nameof(PlayerId), playerId);
         Position = position;
+        Item.SetValue("BaseDirection", direction);
+        Item.SetValue("DirectionStep", 0);
         Item.SetValue(nameof(Direction), direction);
         Item.SetValue("Speed", speed);
         Fuel = fuel;
@@ -44,7 +46,7 @@ public sealed class Ship
 
     public double Direction => (double)Item.GetValue(nameof(Direction));
 
-    public Vector2D Velocity => CalculateVelocity(Item);
+    public Vector2D Velocity => VelocityStrategy.Calculate(Item);
 
     public int Fuel
     {
@@ -60,12 +62,4 @@ public sealed class Ship
 
     internal ShipSnapshot ToSnapshot() =>
         new(Id, PlayerId, Position, Direction, Velocity, Fuel, Rockets, IsTanker, IsActive);
-
-    internal static Vector2D CalculateVelocity(IGameItem item)
-    {
-        var direction = (double)item.GetValue(nameof(Direction));
-        var speed = (double)item.GetValue("Speed");
-        var (sin, cos) = Math.SinCos(direction);
-        return new Vector2D(checked((int)Math.Round(cos * speed)), checked((int)Math.Round(sin * speed)));
-    }
 }

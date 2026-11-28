@@ -148,6 +148,78 @@ public class AdapterGeneratorTests
     }
 
     [Fact]
+    public void GeneratesMultiAdapterCommandsAndAssemblyDependencyRegistrations()
+    {
+        var coreDependency = Assert.Single(typeof(Battle).Assembly.GetCustomAttributes<DependencyAttribute>());
+        Assert.Equal((typeof(IMovingObject), nameof(IMovingObject.Velocity), typeof(VelocityStrategy)),
+            (coreDependency.Contract, coreDependency.PropertyName, coreDependency.Strategy));
+
+        const string source = """
+            using SpaceBattle.Core;
+            using SpaceBattle.GeneratorSample;
+
+            [assembly: Dependency(typeof(ITransferTarget), nameof(ITransferTarget.Tripled), typeof(TripledChargeStrategy))]
+            [assembly: Dependency(typeof(ITransferTarget), nameof(ITransferTarget.Doubled), typeof(DoubledChargeStrategy))]
+
+            namespace SpaceBattle.GeneratorSample;
+
+            [GenerateAdapter]
+            public interface ITransferTarget
+            {
+                int Charge { get; set; }
+
+                [Computed]
+                int Doubled { get; }
+
+                [Computed]
+                int Tripled { get; }
+            }
+
+            internal sealed class DoubledChargeStrategy : IPropertyStrategy
+            {
+                public object Resolve(IGameItem item) => (int)item.GetValue("Charge") * 2;
+            }
+
+            internal sealed class TripledChargeStrategy : IPropertyStrategy
+            {
+                public object Resolve(IGameItem item) => (int)item.GetValue("Charge") * 3;
+            }
+
+            [GenerateCommand]
+            internal sealed class TransferCharge(ITransferTarget receiver, ITransferTarget donor) : ICommand
+            {
+                public void Execute()
+                {
+                    receiver.Charge += donor.Doubled + donor.Tripled;
+                    donor.Charge = 0;
+                }
+            }
+            """;
+
+        var (driverResult, outputCompilation) = RunGenerator(source);
+
+        Assert.Empty(driverResult.Diagnostics);
+        Assert.DoesNotContain(outputCompilation.GetDiagnostics(), diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+
+        WithLoadedAssembly(outputCompilation, assembly =>
+        {
+            var scope = new BattleScope(new Battlefield(5, 5), null);
+            var registrations = assembly.GetType("SpaceBattle.UnitTests.GeneratedRegistrations", throwOnError: true)!;
+            registrations.GetMethod("Register", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [scope]);
+
+            var receiver = new GameItem();
+            receiver.SetValue("Charge", 3);
+            var donor = new GameItem();
+            donor.SetValue("Charge", 4);
+
+            scope.Resolve<ICommand>("Commands.TransferCharge", receiver, donor).Execute();
+
+            Assert.Equal(23, receiver.GetValue("Charge"));
+            Assert.Equal(0, donor.GetValue("Charge"));
+        });
+    }
+
+    [Fact]
     public void SkipsGenerationWhenCompilationHasNoMarkedDeclarations()
     {
         const string source = """
