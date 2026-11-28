@@ -8,6 +8,7 @@ internal sealed class BattleScope
 
     private static readonly BattleScope shared = CreateShared();
     private readonly Dictionary<string, Factory> factories = new(StringComparer.Ordinal);
+    private readonly Dictionary<(GameItem Item, string Rule), ICommand> ruleCommands = new();
     private readonly BattleScope? parent;
 
     private BattleScope()
@@ -40,19 +41,26 @@ internal sealed class BattleScope
         return parent?.FindFactory(key) ?? throw new KeyNotFoundException($"IoC key '{key}' is not registered.");
     }
 
+    private ICommand GetOrCreateCommand(GameItem item, string rule, Func<ICommand> create)
+    {
+        var key = (item, rule);
+        if (!ruleCommands.TryGetValue(key, out var command))
+        {
+            command = create();
+            ruleCommands.Add(key, command);
+        }
+
+        return command;
+    }
+
     private static BattleScope CreateShared()
     {
         var scope = new BattleScope();
         scope.factories.Add("Ioc.Register", (active, args) =>
             new ActionCommand(() => active.factories.Add((string)args[0], (Factory)args[1])));
 
-        MovingObjectAdapterFactory.Register(scope);
+        GeneratedRegistrations.Register(scope);
         scope.Register("IMovingObject.Velocity", (_, args) => Ship.CalculateVelocity((IGameItem)args[0]));
-        scope.Register("Commands.Move", (active, args) =>
-        {
-            var factory = active.Resolve<IMovingObjectAdapterFactory>("IMovingObject.AdapterFactory");
-            return new Move(factory.Create((IGameItem)args[0]), active.Resolve<Battlefield>("Battlefield"));
-        });
         scope.Register("Commands.CheckFuel", (active, args) =>
             new CheckFuel((IGameItem)args[0], active.Resolve<int>("Movement.FuelCost")));
         scope.Register("Commands.BurnFuel", (active, args) =>
@@ -60,10 +68,14 @@ internal sealed class BattleScope
 
         scope.Register("MacroCommand", (active, args) =>
         {
-            var item = (IGameItem)args[0];
-            var operations = active.Resolve<string[]>($"{args[1]}.config");
-            var commands = operations.Select(key => active.Resolve<ICommand>(key, item)).ToArray();
-            return new MacroCommand(item, commands);
+            var item = (GameItem)args[0];
+            var rule = (string)args[1];
+            return active.GetOrCreateCommand(item, rule, () =>
+            {
+                var operations = active.Resolve<string[]>($"{rule}.config");
+                var commands = operations.Select(key => active.Resolve<ICommand>(key, item)).ToArray();
+                return new MacroCommand(item, commands);
+            });
         });
         scope.Register("Movement", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "Movement"));
         return scope;

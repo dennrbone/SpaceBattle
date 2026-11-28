@@ -1,5 +1,6 @@
 namespace SpaceBattle.Core;
 
+[GenerateAdapter]
 public interface IMovingObject
 {
     Vector2D Position { get; set; }
@@ -13,9 +14,7 @@ public interface IMovingObjectAdapterFactory
     IMovingObject Create(IGameItem item);
 }
 
-[AttributeUsage(AttributeTargets.Property)]
-internal sealed class ComputedAttribute : Attribute;
-
+[GenerateCommand]
 internal sealed class Move(IMovingObject target, Battlefield field) : ICommand
 {
     public void Execute()

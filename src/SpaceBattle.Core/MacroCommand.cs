@@ -1,11 +1,10 @@
 namespace SpaceBattle.Core;
 
-internal sealed class MacroCommand(IGameItem item, params ICommand[] commands) : ICommand
+internal sealed class MacroCommand(GameItem item, params ICommand[] commands) : ICommand
 {
     public void Execute()
     {
-        var position = item.GetValue(nameof(IMovingObject.Position));
-        var fuel = item.GetValue(nameof(Ship.Fuel));
+        var snapshot = item.Capture();
 
         try
         {
@@ -14,8 +13,7 @@ internal sealed class MacroCommand(IGameItem item, params ICommand[] commands) :
         }
         catch
         {
-            item.SetValue(nameof(IMovingObject.Position), position);
-            item.SetValue(nameof(Ship.Fuel), fuel);
+            item.Restore(snapshot);
             throw;
         }
     }

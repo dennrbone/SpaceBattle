@@ -1,15 +1,55 @@
 import argparse
 from pathlib import Path
+import re
 from xml.etree import ElementTree
+
+
+GENERATOR_RELATIVE_PATH = Path("tools/SpaceBattle.AdapterGenerator")
+CONDITION_COVERAGE_RE = re.compile(r"\((\d+)/(\d+)\)")
+
+
+def has_cs_sources(root):
+    return root.is_dir() and any(
+        path.is_file() and not {"bin", "obj"}.intersection(path.relative_to(root).parts)
+        for path in root.rglob("*.cs")
+    )
+
+
+def resolve_source_path(bases, filename):
+    candidates = [(base / filename).resolve() for base in bases]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def summarize_class_metrics(item):
+    lines = item.findall("./lines/line")
+    if not lines:
+        return None
+    lines_valid = len(lines)
+    lines_covered = sum(1 for line in lines if int(line.attrib["hits"]) > 0)
+    branches_valid = 0
+    branches_covered = 0
+    for line in lines:
+        if line.attrib.get("branch") == "True":
+            match = CONDITION_COVERAGE_RE.search(line.attrib.get("condition-coverage", ""))
+            if match:
+                branches_covered += int(match.group(1))
+                branches_valid += int(match.group(2))
+    return lines_covered, lines_valid, branches_covered, branches_valid
 
 
 def check_coverage(results):
     source_root = Path("src").resolve()
-    has_sources = any(
-        path.is_file() and not {"bin", "obj"}.intersection(path.relative_to(source_root).parts)
-        for path in source_root.rglob("*.cs")
-    )
-    if not has_sources:
+    generator_root = GENERATOR_RELATIVE_PATH.resolve()
+    required_roots = []
+    if has_cs_sources(source_root):
+        required_roots.append(("src/", source_root))
+    if has_cs_sources(generator_root):
+        required_roots.append(("tools/SpaceBattle.AdapterGenerator/", generator_root))
+
+    if not required_roots:
         print("No application sources under src/. Coverage is not measured yet.")
         return
 
@@ -41,11 +81,45 @@ def check_coverage(results):
     # Coverlet reports filenames relative to the listed source roots.
     bases = [Path(source.text) for source in coverage.findall("./sources/source") if source.text]
     classes = coverage.findall("./packages/package/classes/class")
-    if not classes or any(
-        not any((base / item.attrib["filename"]).resolve().is_relative_to(source_root) for base in bases)
-        for item in classes
-    ):
-        raise ValueError("Cobertura must contain only application sources under src/.")
+    if not classes or not bases:
+        raise ValueError(
+            "Cobertura must contain only application sources under src/ and tools/SpaceBattle.AdapterGenerator/."
+        )
+
+    covered_roots = set()
+    root_metrics = {label: [0, 0, 0, 0] for label, _ in required_roots}
+    has_line_details = any(item.findall("./lines/line") for item in classes)
+
+    for item in classes:
+        resolved = resolve_source_path(bases, item.attrib["filename"])
+        matched = next(
+            ((label, root) for label, root in required_roots if resolved is not None and resolved.is_relative_to(root)),
+            None,
+        )
+        if matched is None:
+            raise ValueError(
+                "Cobertura must contain only application sources under src/ and tools/SpaceBattle.AdapterGenerator/."
+            )
+        label, root = matched
+        metrics = summarize_class_metrics(item)
+        if metrics is not None:
+            covered_roots.add(root)
+            for idx, value in enumerate(metrics):
+                root_metrics[label][idx] += value
+        elif not has_line_details:
+            covered_roots.add(root)
+
+    for label, root in required_roots:
+        if root not in covered_roots:
+            raise ValueError(f"Cobertura is missing coverage data for {label}.")
+
+    if has_line_details:
+        for label, _ in required_roots:
+            lc, lv, bc, bv = root_metrics[label]
+            print(f"{label} lines covered: {lc}/{lv}")
+            print(f"{label} branches covered: {bc}/{bv}")
+            if lc != lv or bc != bv:
+                raise ValueError(f"Coverage for {label} must be 100% for both lines and branches.")
 
     print(f"Application lines covered: {lines_covered}/{lines_valid}")
     print(f"Application branches covered: {branches_covered}/{branches_valid}")
