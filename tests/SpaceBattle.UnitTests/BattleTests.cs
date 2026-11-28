@@ -15,6 +15,7 @@ public class BattleTests
 
         battle.Submit(firstOrder);
         battle.Submit(secondOrder);
+        Assert.Equal(new Vector2D(-2, 1), secondShip.Velocity);
         Assert.Equal(new Vector2D(0, 0), firstShip.Position);
         Assert.Equal(new Vector2D(4, 0), secondShip.Position);
 
@@ -70,8 +71,8 @@ public class BattleTests
         var scope = new BattleScope(new Battlefield(5, 5), null);
         var ship = new Ship(1, new(1, 1), new(1, 0), 3);
 
-        Assert.IsType<Move>(scope.Resolve("Movement", ship));
-        Assert.Throws<KeyNotFoundException>(() => scope.Resolve("movement", ship));
+        Assert.IsType<MacroCommand>(scope.Resolve<ICommand>("Movement", ship.Item));
+        Assert.Throws<KeyNotFoundException>(() => scope.Resolve<ICommand>("movement", ship.Item));
     }
 
     [Fact]

@@ -1,24 +1,31 @@
 namespace SpaceBattle.Core;
 
-public sealed class Ship : IMovingObject
+public sealed class Ship
 {
     internal Ship(int playerId, Vector2D position, Vector2D velocity, int fuel)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(fuel);
         PlayerId = playerId;
         Position = position;
-        Velocity = velocity;
+        Item.SetValue("Direction", Math.Atan2(velocity.Y, velocity.X));
+        Item.SetValue("Speed", double.Hypot(velocity.X, velocity.Y));
         Fuel = fuel;
     }
 
     public int PlayerId { get; }
-    public Vector2D Position { get; internal set; }
-    public Vector2D Velocity { get; }
-    public int Fuel { get; internal set; }
+    internal IGameItem Item { get; } = new GameItem();
 
-    Vector2D IMovingObject.Position
+    public Vector2D Position
     {
-        get => Position;
-        set => Position = value;
+        get => (Vector2D)Item.GetValue(nameof(Position));
+        internal set => Item.SetValue(nameof(Position), value);
+    }
+
+    public Vector2D Velocity => VelocityStrategy.Calculate(Item);
+
+    public int Fuel
+    {
+        get => (int)Item.GetValue(nameof(Fuel));
+        internal set => Item.SetValue(nameof(Fuel), value);
     }
 }
