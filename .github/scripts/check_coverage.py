@@ -5,7 +5,7 @@ from xml.etree import ElementTree
 
 
 GENERATOR_RELATIVE_PATH = Path("tools/SpaceBattle.AdapterGenerator")
-CONDITION_COVERAGE_RE = re.compile(r"\((\d+)/(\d+)\)")
+CONDITION_COVERAGE_RE = re.compile(r"^\s*\d+(?:[.,]\d+)?%\s*\((\d+)/(\d+)\)\s*$")
 
 
 def has_cs_sources(root):
@@ -25,18 +25,35 @@ def resolve_source_path(bases, filename):
 
 def summarize_class_metrics(item):
     lines = item.findall("./lines/line")
-    if not lines:
-        return None
-    lines_valid = len(lines)
-    lines_covered = sum(1 for line in lines if int(line.attrib["hits"]) > 0)
+    lines_valid = 0
+    lines_covered = 0
     branches_valid = 0
     branches_covered = 0
     for line in lines:
-        if line.attrib.get("branch") == "True":
-            match = CONDITION_COVERAGE_RE.search(line.attrib.get("condition-coverage", ""))
-            if match:
-                branches_covered += int(match.group(1))
-                branches_valid += int(match.group(2))
+        hits = int(line.attrib["hits"])
+        if hits < 0:
+            raise ValueError("Cobertura contains negative line hit counts.")
+        lines_valid += 1
+        if hits > 0:
+            lines_covered += 1
+
+        branch_flag = line.attrib.get("branch", "False").lower()
+        if branch_flag == "true":
+            condition_coverage = line.attrib.get("condition-coverage")
+            if condition_coverage is None:
+                raise ValueError("Cobertura branch line is missing condition-coverage.")
+            match = CONDITION_COVERAGE_RE.fullmatch(condition_coverage)
+            if match is None:
+                raise ValueError(f"Cobertura branch line has invalid condition-coverage '{condition_coverage}'.")
+            covered = int(match.group(1))
+            valid = int(match.group(2))
+            if valid <= 0 or not (0 <= covered <= valid):
+                raise ValueError(f"Cobertura branch line has invalid branch counts '{condition_coverage}'.")
+            branches_covered += covered
+            branches_valid += valid
+        elif branch_flag != "false":
+            raise ValueError(f"Cobertura contains invalid branch attribute '{line.attrib['branch']}'.")
+
     return lines_covered, lines_valid, branches_covered, branches_valid
 
 
@@ -86,9 +103,7 @@ def check_coverage(results):
             "Cobertura must contain only application sources under src/ and tools/SpaceBattle.AdapterGenerator/."
         )
 
-    covered_roots = set()
     root_metrics = {label: [0, 0, 0, 0] for label, _ in required_roots}
-    has_line_details = any(item.findall("./lines/line") for item in classes)
 
     for item in classes:
         resolved = resolve_source_path(bases, item.attrib["filename"])
@@ -100,29 +115,26 @@ def check_coverage(results):
             raise ValueError(
                 "Cobertura must contain only application sources under src/ and tools/SpaceBattle.AdapterGenerator/."
             )
-        label, root = matched
+        label, _ = matched
         metrics = summarize_class_metrics(item)
-        if metrics is not None:
-            covered_roots.add(root)
-            for idx, value in enumerate(metrics):
-                root_metrics[label][idx] += value
-        elif not has_line_details:
-            covered_roots.add(root)
+        for idx, value in enumerate(metrics):
+            root_metrics[label][idx] += value
 
-    for label, root in required_roots:
-        if root not in covered_roots:
-            raise ValueError(f"Cobertura is missing coverage data for {label}.")
-
-    if has_line_details:
-        for label, _ in required_roots:
-            lc, lv, bc, bv = root_metrics[label]
-            print(f"{label} lines covered: {lc}/{lv}")
-            print(f"{label} branches covered: {bc}/{bv}")
-            if lc != lv or bc != bv:
-                raise ValueError(f"Coverage for {label} must be 100% for both lines and branches.")
+    for label, _ in required_roots:
+        lc, lv, bc, bv = root_metrics[label]
+        print(f"{label} lines covered: {lc}/{lv}")
+        print(f"{label} branches covered: {bc}/{bv}")
 
     print(f"Application lines covered: {lines_covered}/{lines_valid}")
     print(f"Application branches covered: {branches_covered}/{branches_valid}")
+
+    for label, _ in required_roots:
+        lc, lv, bc, bv = root_metrics[label]
+        if lv <= 0:
+            raise ValueError(f"Cobertura is missing measurable line data for {label}.")
+        if lc != lv or bc != bv:
+            raise ValueError(f"Coverage for {label} must be 100% for both lines and branches.")
+
     if not (0 <= lines_covered <= lines_valid and 0 <= branches_covered <= branches_valid):
         raise ValueError("Cobertura contains invalid coverage counts.")
     if lines_covered != lines_valid or branches_covered != branches_valid:

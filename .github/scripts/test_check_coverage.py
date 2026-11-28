@@ -31,6 +31,21 @@ class CoverageCheckTest(unittest.TestCase):
             encoding="utf-8",
         )
 
+    @staticmethod
+    def build_lines_xml(lines, valid_lines, branches, valid_branches):
+        entries = []
+        for number in range(1, valid_lines + 1):
+            hits = 1 if number <= lines else 0
+            if number == 1 and valid_branches > 0:
+                percent = int(branches * 100 // valid_branches)
+                entries.append(
+                    f'<line number="{number}" hits="{hits}" branch="True" '
+                    f'condition-coverage="{percent}% ({branches}/{valid_branches})" />'
+                )
+            else:
+                entries.append(f'<line number="{number}" hits="{hits}" branch="False" />')
+        return f"<lines>{''.join(entries)}</lines>"
+
     def write_coverage(
         self,
         lines,
@@ -45,7 +60,8 @@ class CoverageCheckTest(unittest.TestCase):
         collector.mkdir(exist_ok=True)
         sources_xml = "".join(f"<source>{source}</source>" for source in sources)
         if classes_xml is None:
-            classes_xml = f'<class filename="{filename}" />'
+            lines_xml = self.build_lines_xml(lines, valid_lines, branches, valid_branches)
+            classes_xml = f'<class filename="{filename}">{lines_xml}</class>'
         (collector / "coverage.cobertura.xml").write_text(
             '<coverage line-rate="1" branch-rate="1" '
             f'lines-covered="{lines}" lines-valid="{valid_lines}" '
@@ -112,10 +128,32 @@ class CoverageCheckTest(unittest.TestCase):
         self.write_coverage(2, 2, 2, 2, classes_xml=classes_xml)
         self.assert_check(0, "tools/SpaceBattle.AdapterGenerator/ branches covered: 2/2")
 
+    def test_projects_with_measurable_lines_and_zero_branches_pass(self):
+        self.add_generator_source()
+        classes_xml = (
+            '<class filename="src/Application.cs"><lines>'
+            '<line number="1" hits="1" branch="False" />'
+            '</lines></class>'
+            '<class filename="tools/SpaceBattle.AdapterGenerator/AdapterSourceGenerator.cs"><lines>'
+            '<line number="1" hits="1" branch="False" />'
+            '</lines></class>'
+        )
+        self.write_coverage(2, 2, 0, 0, classes_xml=classes_xml)
+        self.assert_check(0, "tools/SpaceBattle.AdapterGenerator/ branches covered: 0/0")
+
+    def test_report_with_100_percent_totals_and_classes_without_lines_fails(self):
+        self.add_generator_source()
+        classes_xml = (
+            '<class filename="src/Application.cs" />'
+            '<class filename="tools/SpaceBattle.AdapterGenerator/AdapterSourceGenerator.cs" />'
+        )
+        self.write_coverage(10, 10, 2, 2, classes_xml=classes_xml)
+        self.assert_check(1, "missing measurable line data for src/")
+
     def test_missing_generator_coverage_fails_when_generator_sources_exist(self):
         self.add_generator_source()
         self.write_coverage(100, 100, 2, 2, filename="src/Application.cs")
-        self.assert_check(1, "missing coverage data for tools/SpaceBattle.AdapterGenerator/")
+        self.assert_check(1, "missing measurable line data for tools/SpaceBattle.AdapterGenerator/")
 
     def test_missing_generator_lines_fails_when_line_details_exist(self):
         self.add_generator_source()
@@ -126,7 +164,7 @@ class CoverageCheckTest(unittest.TestCase):
             '<class filename="tools/SpaceBattle.AdapterGenerator/AdapterSourceGenerator.cs"><lines /></class>'
         )
         self.write_coverage(1, 1, 0, 0, classes_xml=classes_xml)
-        self.assert_check(1, "missing coverage data for tools/SpaceBattle.AdapterGenerator/")
+        self.assert_check(1, "missing measurable line data for tools/SpaceBattle.AdapterGenerator/")
 
     def test_partial_generator_branch_coverage_fails(self):
         self.add_generator_source()
@@ -141,15 +179,49 @@ class CoverageCheckTest(unittest.TestCase):
         self.write_coverage(2, 2, 1, 2, classes_xml=classes_xml)
         self.assert_check(1, "Coverage for tools/SpaceBattle.AdapterGenerator/ must be 100%")
 
+    def test_partial_core_line_coverage_fails_independently(self):
+        self.add_generator_source()
+        classes_xml = (
+            '<class filename="src/Application.cs"><lines>'
+            '<line number="1" hits="1" branch="False" />'
+            '<line number="2" hits="0" branch="False" />'
+            '</lines></class>'
+            '<class filename="tools/SpaceBattle.AdapterGenerator/AdapterSourceGenerator.cs"><lines>'
+            '<line number="1" hits="1" branch="False" />'
+            '</lines></class>'
+        )
+        self.write_coverage(2, 3, 0, 0, classes_xml=classes_xml)
+        self.assert_check(1, "Coverage for src/ must be 100%")
+
+    def test_invalid_branch_line_metrics_fail(self):
+        cases = (
+            ('<line number="1" hits="1" branch="True" />', "missing condition-coverage"),
+            ('<line number="1" hits="1" branch="True" condition-coverage="100%" />', "invalid condition-coverage"),
+            ('<line number="1" hits="1" branch="True" condition-coverage="100% (0/0)" />', "invalid branch counts"),
+            ('<line number="1" hits="1" branch="True" condition-coverage="150% (3/2)" />', "invalid branch counts"),
+            ('<line number="1" hits="1" branch="maybe" />', "invalid branch attribute"),
+        )
+        for line_xml, message in cases:
+            with self.subTest(line_xml=line_xml):
+                classes_xml = f'<class filename="src/Application.cs"><lines>{line_xml}</lines></class>'
+                self.write_coverage(1, 1, 2, 2, classes_xml=classes_xml)
+                self.assert_check(1, message)
+
     def test_rejects_other_tools_paths(self):
         self.add_generator_source()
         other_tool = self.root / "tools/OtherTool"
         other_tool.mkdir(parents=True)
         (other_tool / "Other.cs").touch()
         classes_xml = (
-            '<class filename="src/Application.cs" />'
-            '<class filename="tools/SpaceBattle.AdapterGenerator/AdapterSourceGenerator.cs" />'
-            '<class filename="tools/OtherTool/Other.cs" />'
+            '<class filename="src/Application.cs"><lines>'
+            '<line number="1" hits="1" branch="False" />'
+            '</lines></class>'
+            '<class filename="tools/SpaceBattle.AdapterGenerator/AdapterSourceGenerator.cs"><lines>'
+            '<line number="1" hits="1" branch="False" />'
+            '</lines></class>'
+            '<class filename="tools/OtherTool/Other.cs"><lines>'
+            '<line number="1" hits="1" branch="False" />'
+            '</lines></class>'
         )
         self.write_coverage(3, 3, 0, 0, classes_xml=classes_xml)
         self.assert_check(1, "only application sources under src/ and tools/SpaceBattle.AdapterGenerator/")

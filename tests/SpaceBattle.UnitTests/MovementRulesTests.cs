@@ -33,8 +33,9 @@ public class MovementRulesTests
         var strategy = scope.Resolve<ICommand>("Ioc.Register", "IMovingObject.Velocity",
             (BattleScope.Factory)((_, args) =>
             {
-                Assert.Same(ship.Item, args[0]);
-                Assert.Equal(1, ship.Fuel);
+                var current = (IGameItem)args[0];
+                Assert.Equal(1, current.GetValue(nameof(Ship.Fuel)));
+                Assert.Equal(3, ship.Fuel);
                 return new Vector2D(1, 0);
             }));
         strategy.Execute();

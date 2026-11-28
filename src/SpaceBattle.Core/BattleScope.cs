@@ -8,7 +8,7 @@ internal sealed class BattleScope
 
     private static readonly BattleScope shared = CreateShared();
     private readonly Dictionary<string, Factory> factories = new(StringComparer.Ordinal);
-    private readonly Dictionary<(GameItem Item, string Rule), ICommand> ruleCommands = new();
+    private readonly Dictionary<IGameItem, Dictionary<string, ICommand>> ruleCommands = new(ReferenceEqualityComparer.Instance);
     private readonly BattleScope? parent;
 
     private BattleScope()
@@ -41,13 +41,18 @@ internal sealed class BattleScope
         return parent?.FindFactory(key) ?? throw new KeyNotFoundException($"IoC key '{key}' is not registered.");
     }
 
-    private ICommand GetOrCreateCommand(GameItem item, string rule, Func<ICommand> create)
+    private ICommand GetOrCreateCommand(IGameItem item, string rule, Func<ICommand> create)
     {
-        var key = (item, rule);
-        if (!ruleCommands.TryGetValue(key, out var command))
+        if (!ruleCommands.TryGetValue(item, out var byRule))
+        {
+            byRule = new Dictionary<string, ICommand>(StringComparer.Ordinal);
+            ruleCommands.Add(item, byRule);
+        }
+
+        if (!byRule.TryGetValue(rule, out var command))
         {
             command = create();
-            ruleCommands.Add(key, command);
+            byRule.Add(rule, command);
         }
 
         return command;
@@ -68,13 +73,13 @@ internal sealed class BattleScope
 
         scope.Register("MacroCommand", (active, args) =>
         {
-            var item = (GameItem)args[0];
+            var item = (IGameItem)args[0];
             var rule = (string)args[1];
             return active.GetOrCreateCommand(item, rule, () =>
             {
                 var operations = active.Resolve<string[]>($"{rule}.config");
-                var commands = operations.Select(key => active.Resolve<ICommand>(key, item)).ToArray();
-                return new MacroCommand(item, commands);
+                return new MacroCommand(item, buffered =>
+                    operations.Select(key => active.Resolve<ICommand>(key, buffered)).ToArray());
             });
         });
         scope.Register("Movement", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "Movement"));

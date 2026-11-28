@@ -13,7 +13,7 @@ public sealed class Ship
     }
 
     public int PlayerId { get; }
-    internal GameItem Item { get; } = new();
+    internal IGameItem Item { get; } = new GameItem();
 
     public Vector2D Position
     {
