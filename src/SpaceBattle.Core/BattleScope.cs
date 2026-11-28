@@ -16,32 +16,16 @@ internal sealed class BattleScope
     }
 
     public BattleScope(Battlefield field, int? movementFuelCost, string? movementJson = null)
-        : this(new BattleConfig { MovementFuelCost = movementFuelCost, MovementJson = movementJson }, field)
-    {
-    }
-
-    public BattleScope(BattleConfig config, Battlefield field)
     {
         parent = shared;
-        var cost = config.MovementFuelCost.GetValueOrDefault();
-        ArgumentOutOfRangeException.ThrowIfNegative(cost, "movementFuelCost");
+        var cost = movementFuelCost.GetValueOrDefault();
+        ArgumentOutOfRangeException.ThrowIfNegative(cost, nameof(movementFuelCost));
 
-        var json = config.MovementJson ?? ReadDefaultMovement(config.MovementFuelCost.HasValue);
-        var operations = LoadMovement(json, config.MovementFuelCost);
-        var fireOperations = config.RocketAmmoCost.HasValue
-            ? new[] { "Commands.ConsumeRocket", "Commands.FireRocket" }
-            : new[] { "Commands.FireRocket" };
-
+        var json = movementJson ?? ReadDefaultMovement(movementFuelCost.HasValue);
+        var operations = LoadMovement(json, movementFuelCost);
         Register("Battlefield", (_, _) => field);
         Register("Movement.FuelCost", (_, _) => cost);
         Register("Movement.config", (_, _) => operations);
-        Register("StraightMove.config", (_, _) => new[] { "Commands.Move" });
-        Register("RotationStep", (_, _) => new RotationStep(config.RotationStepRadians));
-        Register("RotateClockwise.config", (_, _) => new[] { "Commands.RotateClockwise" });
-        Register("RotateCounterClockwise.config", (_, _) => new[] { "Commands.RotateCounterClockwise" });
-        Register("Fire.AmmoCost", (_, _) => config.RocketAmmoCost.GetValueOrDefault());
-        Register("Fire.config", (_, _) => fireOperations);
-        Register("Refuel.MaxTransfer", (_, _) => config.MaxFuelTransfer);
     }
 
     public T Resolve<T>(string key, params object[] args) => (T)FindFactory(key)(this, args);
@@ -86,10 +70,6 @@ internal sealed class BattleScope
             new CheckFuel((IGameItem)args[0], active.Resolve<int>("Movement.FuelCost")));
         scope.Register("Commands.BurnFuel", (active, args) =>
             new BurnFuel((IGameItem)args[0], active.Resolve<int>("Movement.FuelCost")));
-        scope.Register("Commands.ConsumeRocket", (active, args) =>
-            new ConsumeRocket((IGameItem)args[0], active.Resolve<int>("Fire.AmmoCost")));
-        scope.Register("Commands.TransferFuel", (active, args) =>
-            new TransferFuel((IGameItem)args[0], (IGameItem)args[1], (int)args[2], active.Resolve<int>("Refuel.MaxTransfer")));
 
         scope.Register("MacroCommand", (active, args) =>
         {
@@ -103,10 +83,6 @@ internal sealed class BattleScope
             });
         });
         scope.Register("Movement", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "Movement"));
-        scope.Register("StraightMove", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "StraightMove"));
-        scope.Register("RotateClockwise", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "RotateClockwise"));
-        scope.Register("RotateCounterClockwise", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "RotateCounterClockwise"));
-        scope.Register("Fire", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "Fire"));
         return scope;
     }
 
