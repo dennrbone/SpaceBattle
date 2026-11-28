@@ -114,8 +114,6 @@ public class ObservationAndRatingTests
         Assert.Equal(result1, repeatedComplete);
         Assert.Equal(result1, fetched);
         Assert.Single(server.GetMatchHistory());
-        Assert.Equal(1, server.CountPreviousMatches(alice.PlayerId, bob.PlayerId));
-        Assert.Equal(1, server.CountPreviousMatches(bob.PlayerId, alice.PlayerId));
         Assert.Equal(984, server.GetPlayer(alice.PlayerId).Rating);
         Assert.Equal(1016, server.GetPlayer(bob.PlayerId).Rating);
 
@@ -145,50 +143,6 @@ public class ObservationAndRatingTests
         server.StopParticipation(bob);
         var rematch = server.RunMatchmaking();
         Assert.Equal((alice.PlayerId, charlie.PlayerId), (rematch.Battle!.Player1Id, rematch.Battle.Player2Id));
-    }
-
-    [Fact]
-    public void SupportsReplacingRatingCalculatorAndGapPolicyWithoutModifyingServer()
-    {
-        var server = new SpaceBattleServer(
-            ratingCalculator: new FixedDeltaRatingCalculator(100),
-            ratingGapPolicy: new AlwaysProposeGapPolicy());
-        server.RegisterRuleSet(MatchmakingAndServerTests.CreateDuelRule("duel"));
-
-        var p1 = server.Login(server.RegisterPlayer("p1", "pw", 1000).Login, "pw");
-        var p2 = server.Login(server.RegisterPlayer("p2", "pw", 1000).Login, "pw");
-        server.UploadProgram(p1, CSharpProgramRuntime.DefaultLanguage, MatchmakingAndServerTests.ValidFireProgram);
-        server.UploadProgram(p2, CSharpProgramRuntime.DefaultLanguage, MatchmakingAndServerTests.ValidRotateProgram);
-        server.SelectRules(p1, ["duel"]);
-        server.SelectRules(p2, ["duel"]);
-        server.ActivateParticipation(p1);
-        server.ActivateParticipation(p2);
-
-        var proposal = server.RunMatchmaking().Proposal!;
-        server.AcceptProposal(p1, proposal.ProposalId);
-        var battle = server.AcceptProposal(p2, proposal.ProposalId).Battle!;
-
-        server.StartBattle(battle.BattleId);
-        var result = server.RunBattleToCompletion(battle.BattleId);
-
-        Assert.Equal((1100, 900), (result.Player1RatingAfter, result.Player2RatingAfter));
-        Assert.Equal((1100, 900), (server.GetPlayer(p1.PlayerId).Rating, server.GetPlayer(p2.PlayerId).Rating));
-    }
-
-    private sealed class FixedDeltaRatingCalculator(int delta) : IRatingCalculator
-    {
-        public (int Player1Rating, int Player2Rating) Calculate(
-            int player1Rating,
-            int player2Rating,
-            BattleStatus outcome,
-            int? winnerPlayerId,
-            int player1Id) =>
-            (player1Rating + delta, player2Rating - delta);
-    }
-
-    private sealed class AlwaysProposeGapPolicy : IRatingGapPolicy
-    {
-        public bool RequiresProposal(RuleSet ruleSet, int firstRating, int secondRating) => true;
     }
 
     internal sealed class RecordingObserver : IBattleObserver

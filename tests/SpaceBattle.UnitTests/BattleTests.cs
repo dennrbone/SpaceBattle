@@ -79,7 +79,7 @@ public class BattleTests
     public void MoveAddsVelocityToThePositionOfAMovingObject()
     {
         var target = new MovingObject(new(1, 2), new(2, -1));
-        ICommand move = new Move(target);
+        ICommand move = new Move(target, new Battlefield(5, 5));
 
         move.Execute();
 

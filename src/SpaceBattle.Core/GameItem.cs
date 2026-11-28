@@ -15,11 +15,6 @@ public sealed class GameItem : IGameItem
     public void SetValue(string key, object value) => values[key] = value;
 }
 
-internal interface IPropertyStrategy
-{
-    object Resolve(IGameItem item);
-}
-
 [AttributeUsage(AttributeTargets.Interface)]
 internal sealed class GenerateAdapterAttribute : Attribute;
 
@@ -28,11 +23,3 @@ internal sealed class GenerateCommandAttribute : Attribute;
 
 [AttributeUsage(AttributeTargets.Property)]
 internal sealed class ComputedAttribute : Attribute;
-
-[AttributeUsage(AttributeTargets.Assembly, AllowMultiple = true)]
-internal sealed class DependencyAttribute(Type contract, string propertyName, Type strategy) : Attribute
-{
-    public Type Contract { get; } = contract;
-    public string PropertyName { get; } = propertyName;
-    public Type Strategy { get; } = strategy;
-}

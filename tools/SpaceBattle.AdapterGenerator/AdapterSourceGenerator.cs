@@ -11,7 +11,6 @@ public sealed class AdapterSourceGenerator : IIncrementalGenerator
     private const string GenerateAdapterAttributeName = "SpaceBattle.Core.GenerateAdapterAttribute";
     private const string GenerateCommandAttributeName = "SpaceBattle.Core.GenerateCommandAttribute";
     private const string ComputedAttributeName = "SpaceBattle.Core.ComputedAttribute";
-    private const string DependencyAttributeName = "SpaceBattle.Core.DependencyAttribute";
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
@@ -39,16 +38,7 @@ public sealed class AdapterSourceGenerator : IIncrementalGenerator
         ImmutableArray<INamedTypeSymbol> adapters,
         ImmutableArray<INamedTypeSymbol> commands)
     {
-        var dependencies = compilation.Assembly.GetAttributes()
-            .Where(static attribute => attribute.AttributeClass!.ToDisplayString() == DependencyAttributeName)
-            .Select(static attribute => (
-                Contract: (INamedTypeSymbol)attribute.ConstructorArguments[0].Value!,
-                PropertyName: (string)attribute.ConstructorArguments[1].Value!,
-                Strategy: (INamedTypeSymbol)attribute.ConstructorArguments[2].Value!))
-            .OrderBy(static dep => $"{dep.Contract.Name}.{dep.PropertyName}", StringComparer.Ordinal)
-            .ToArray();
-
-        if (adapters.Length + commands.Length + dependencies.Length == 0)
+        if (adapters.Length + commands.Length == 0)
             return;
 
         var registrations = new StringBuilder();
@@ -57,18 +47,6 @@ public sealed class AdapterSourceGenerator : IIncrementalGenerator
             var (hintName, source, adapterRegistrations) = GenerateAdapter(compilation, contract);
             output.AddSource(hintName, source);
             registrations.Append(adapterRegistrations);
-        }
-
-        for (var i = 0; i < dependencies.Length; i++)
-        {
-            var (contract, propertyName, strategy) = dependencies[i];
-            var strategyType = strategy.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-            var key = $"{contract.Name}.{propertyName}";
-            registrations.AppendLine($$"""
-                        var strategy{{i}} = new {{strategyType}}();
-                        scope.Resolve<global::SpaceBattle.Core.ICommand>("Ioc.Register", "{{key}}",
-                            (global::SpaceBattle.Core.BattleScope.Factory)((_, args) => strategy{{i}}.Resolve((global::SpaceBattle.Core.IGameItem)args[0]))).Execute();
-                """);
         }
 
         foreach (var command in commands.OrderBy(static symbol => symbol.ToDisplayString(), StringComparer.Ordinal))
@@ -170,23 +148,18 @@ public sealed class AdapterSourceGenerator : IIncrementalGenerator
     {
         var commandType = command.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
         var constructor = command.InstanceConstructors[0];
-        var itemIndex = 0;
-        var arguments = new List<string>();
-        foreach (var parameter in constructor.Parameters)
+        var arguments = constructor.Parameters.Select(static parameter =>
         {
             if (HasAttribute(parameter.Type, GenerateAdapterAttributeName))
             {
                 var ns = parameter.Type.ContainingNamespace.ToDisplayString();
                 var stem = GetStem(parameter.Type.Name);
-                arguments.Add(
-                    $"active.Resolve<global::{ns}.I{stem}AdapterFactory>(\"{parameter.Type.Name}.AdapterFactory\").Create((global::SpaceBattle.Core.IGameItem)args[{itemIndex++}])");
+                return $"active.Resolve<global::{ns}.I{stem}AdapterFactory>(\"{parameter.Type.Name}.AdapterFactory\").Create((global::SpaceBattle.Core.IGameItem)args[0])";
             }
-            else
-            {
-                var type = parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-                arguments.Add($"active.Resolve<{type}>(\"{parameter.Type.Name}\")");
-            }
-        }
+
+            var type = parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+            return $"active.Resolve<{type}>(\"{parameter.Type.Name}\")";
+        });
 
         var argumentList = string.Join(", ", arguments);
         return $$"""

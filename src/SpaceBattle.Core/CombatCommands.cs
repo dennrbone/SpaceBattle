@@ -3,34 +3,22 @@ namespace SpaceBattle.Core;
 [GenerateAdapter]
 public interface IRotatableObject
 {
-    double BaseDirection { get; }
-    int DirectionStep { get; set; }
     double Direction { get; set; }
 }
 
+internal readonly record struct RotationStep(double Radians);
+
 [GenerateCommand]
-internal sealed class RotateClockwise(IRotatableObject target, RotationSettings settings) : ICommand
+internal sealed class RotateClockwise(IRotatableObject target, RotationStep step) : ICommand
 {
-    public void Execute()
-    {
-        var nextStep = settings.AdvanceStep(target.DirectionStep, -1);
-        target.DirectionStep = nextStep;
-        target.Direction = settings.ComputeAngle(target.BaseDirection, nextStep);
-    }
+    public void Execute() => target.Direction -= step.Radians;
 }
 
 [GenerateCommand]
-internal sealed class RotateCounterClockwise(IRotatableObject target, RotationSettings settings) : ICommand
+internal sealed class RotateCounterClockwise(IRotatableObject target, RotationStep step) : ICommand
 {
-    public void Execute()
-    {
-        var nextStep = settings.AdvanceStep(target.DirectionStep, 1);
-        target.DirectionStep = nextStep;
-        target.Direction = settings.ComputeAngle(target.BaseDirection, nextStep);
-    }
+    public void Execute() => target.Direction += step.Radians;
 }
-
-public readonly record struct PendingRocket(int OwnerPlayerId, Vector2D Position, double Direction);
 
 [GenerateAdapter]
 public interface IArmedObject
@@ -38,45 +26,50 @@ public interface IArmedObject
     int PlayerId { get; }
     Vector2D Position { get; }
     double Direction { get; }
-    PendingRocket PendingRocket { get; set; }
+}
+
+internal sealed class RocketLauncher(Func<int, Vector2D, double, Rocket> spawn)
+{
+    public Rocket Launch(int ownerPlayerId, Vector2D position, double direction) =>
+        spawn(ownerPlayerId, position, direction);
 }
 
 [GenerateCommand]
-internal sealed class FireRocket(IArmedObject shooter) : ICommand
+internal sealed class FireRocket(IArmedObject shooter, RocketLauncher launcher) : ICommand
 {
-    public void Execute() =>
-        shooter.PendingRocket = new PendingRocket(shooter.PlayerId, shooter.Position, shooter.Direction);
+    public void Execute() => launcher.Launch(shooter.PlayerId, shooter.Position, shooter.Direction);
 }
 
-[GenerateAdapter]
-public interface IRocketMagazine
-{
-    int Rockets { get; set; }
-}
-
-internal readonly record struct RocketAmmoCost(int Amount);
-
-[GenerateCommand]
-internal sealed class ConsumeRocket(IRocketMagazine target, RocketAmmoCost cost) : ICommand
+internal sealed class ConsumeRocket(IGameItem item, int cost) : ICommand
 {
     public void Execute()
     {
-        var rockets = target.Rockets;
-        if (rockets < cost.Amount)
+        var rockets = (int)item.GetValue(nameof(Ship.Rockets));
+        if (rockets < cost)
             throw new InsufficientRocketsException();
 
-        target.Rockets = rockets - cost.Amount;
+        item.SetValue(nameof(Ship.Rockets), rockets - cost);
     }
 }
 
-internal sealed class InsufficientRocketsException()
-    : OrderRejectedException(OrderResult.InsufficientRockets, "The ship has no rockets remaining.");
+internal sealed class TransferFuel(IGameItem receiver, IGameItem tanker, int requestedAmount, int maxTransfer) : ICommand
+{
+    public void Execute()
+    {
+        if (requestedAmount <= 0)
+            throw new InvalidRefuelAmountException();
 
-internal sealed class InvalidRefuelAmountException()
-    : OrderRejectedException(OrderResult.InvalidRefuelAmount, "The fuel transfer amount must be positive.");
+        var tankerFuel = (int)tanker.GetValue(nameof(Ship.Fuel));
+        if (tankerFuel <= 0)
+            throw new InsufficientFuelException();
 
-internal sealed class RefuelDisabledException()
-    : OrderRejectedException(OrderResult.RefuelDisabled, "Refueling is disabled in this battle.");
+        var transferred = Math.Min(Math.Min(requestedAmount, maxTransfer), tankerFuel);
+        var receiverFuel = (int)receiver.GetValue(nameof(Ship.Fuel));
+        tanker.SetValue(nameof(Ship.Fuel), tankerFuel - transferred);
+        receiver.SetValue(nameof(Ship.Fuel), receiverFuel + transferred);
+    }
+}
 
-internal sealed class TankerUnavailableException()
-    : OrderRejectedException(OrderResult.TankerUnavailable, "The requested tanker ship is unavailable.");
+internal sealed class InsufficientRocketsException() : Exception("The ship has no rockets remaining.");
+
+internal sealed class InvalidRefuelAmountException() : Exception("The fuel transfer amount must be positive.");
