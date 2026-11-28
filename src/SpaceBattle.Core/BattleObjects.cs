@@ -23,7 +23,7 @@ public sealed class Rocket
     internal IGameItem Item { get; } = new GameItem();
     public Vector2D Position => (Vector2D)Item.GetValue("Position");
     public double Direction => (double)Item.GetValue("Direction");
-    public Vector2D Velocity => Ship.CalculateVelocity(Item);
+    public Vector2D Velocity => VelocityStrategy.Calculate(Item);
 
     internal ProjectileSnapshot ToSnapshot() => new(Id, OwnerPlayerId, Position, Direction, Velocity);
 }
@@ -42,7 +42,7 @@ public sealed class Meteorite
     internal IGameItem Item { get; } = new GameItem();
     public Vector2D Position => (Vector2D)Item.GetValue("Position");
     public double Direction => (double)Item.GetValue("Direction");
-    public Vector2D Velocity => Ship.CalculateVelocity(Item);
+    public Vector2D Velocity => VelocityStrategy.Calculate(Item);
 
     internal MeteoriteSnapshot ToSnapshot() => new(Id, Position, Direction, Velocity);
 }

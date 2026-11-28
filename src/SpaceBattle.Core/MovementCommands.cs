@@ -1,3 +1,7 @@
+using SpaceBattle.Core;
+
+[assembly: Dependency(typeof(IMovingObject), nameof(IMovingObject.Velocity), typeof(VelocityStrategy))]
+
 namespace SpaceBattle.Core;
 
 [GenerateAdapter]
@@ -14,47 +18,91 @@ public interface IMovingObjectAdapterFactory
     IMovingObject Create(IGameItem item);
 }
 
+[GenerateAdapter]
+public interface IFuelTank
+{
+    int Fuel { get; set; }
+}
+
+internal readonly record struct MovementFuelCost(int Amount);
+
+internal readonly record struct FuelTransferRequest(int Amount);
+
+internal readonly record struct FuelTransferLimit(int MaxAmount);
+
 [GenerateCommand]
-internal sealed class Move(IMovingObject target, Battlefield field) : ICommand
+internal sealed class Move(IMovingObject target) : ICommand
 {
     public void Execute()
     {
         var position = target.Position;
         var velocity = target.Velocity;
-        var x = (long)position.X + velocity.X;
-        var y = (long)position.Y + velocity.Y;
-        if (!field.Contains(x, y))
+        Vector2D destination;
+        try
+        {
+            destination = new Vector2D(checked(position.X + velocity.X), checked(position.Y + velocity.Y));
+        }
+        catch (OverflowException)
+        {
             throw new OutsideBattlefieldException();
+        }
 
-        target.Position = new Vector2D((int)x, (int)y);
+        target.Position = destination;
     }
 }
 
-internal sealed class CheckFuel(IGameItem item, int cost) : ICommand
+[GenerateCommand]
+internal sealed class CheckFuel(IFuelTank target, MovementFuelCost cost) : ICommand
 {
     public void Execute()
     {
-        if ((int)item.GetValue(nameof(Ship.Fuel)) < cost)
+        if (target.Fuel < cost.Amount)
             throw new InsufficientFuelException();
     }
 }
 
-internal sealed class BurnFuel(IGameItem item, int cost) : ICommand
+[GenerateCommand]
+internal sealed class BurnFuel(IFuelTank target, MovementFuelCost cost) : ICommand
 {
     public void Execute()
     {
-        var fuel = (int)item.GetValue(nameof(Ship.Fuel));
-        if (fuel < cost)
+        var fuel = target.Fuel;
+        if (fuel < cost.Amount)
             throw new InsufficientFuelException();
 
-        item.SetValue(nameof(Ship.Fuel), fuel - cost);
+        target.Fuel = fuel - cost.Amount;
     }
 }
 
-internal sealed class InsufficientFuelException() : Exception("The ship has insufficient fuel.")
+[GenerateCommand]
+internal sealed class TransferFuel(
+    IFuelTank receiver,
+    IFuelTank tanker,
+    FuelTransferRequest request,
+    FuelTransferLimit limit) : ICommand
 {
+    public void Execute()
+    {
+        if (request.Amount <= 0)
+            throw new InvalidRefuelAmountException();
+
+        var available = tanker.Fuel;
+        if (available <= 0)
+            throw new InsufficientFuelException();
+
+        var transferred = Math.Min(Math.Min(request.Amount, limit.MaxAmount), available);
+        tanker.Fuel = available - transferred;
+        receiver.Fuel += transferred;
+    }
 }
 
-internal sealed class OutsideBattlefieldException() : Exception("The destination is outside the battlefield.")
+internal abstract class OrderRejectedException(OrderResult reason, string message) : Exception(message)
 {
+    public OrderResult Reason { get; } = reason;
 }
+
+internal sealed class InsufficientFuelException()
+    : OrderRejectedException(OrderResult.InsufficientFuel, "The ship has insufficient fuel.");
+
+internal sealed class OutsideBattlefieldException()
+    : OrderRejectedException(OrderResult.OutsideBattlefield, "The destination is outside the battlefield.");

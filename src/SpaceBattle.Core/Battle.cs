@@ -5,6 +5,7 @@ public sealed class Battle
     private readonly BattleConfig config;
     private readonly Battlefield field;
     private readonly BattleScope scope;
+    private readonly RotationSettings rotation;
     private readonly Dictionary<int, Ship> ships = new();
     private readonly List<Rocket> rockets = [];
     private readonly List<Meteorite> meteorites = [];
@@ -13,7 +14,6 @@ public sealed class Battle
     private int step;
     private int nextObjectId = 1;
     private int meteoriteSpawnIndex;
-    private Rocket? lastSpawnedRocket;
 
     public Battle(int width, int height, int? movementFuelCost = null, string? movementJson = null)
         : this(new BattleConfig
@@ -32,19 +32,12 @@ public sealed class Battle
         this.config = config;
         field = new Battlefield(config.Width, config.Height);
         ValidateConfig(config, field);
+        rotation = RotationSettings.FromStep(config.RotationStepRadians);
         scope = new BattleScope(config, field);
 
-        var launcher = new RocketLauncher(SpawnRocket);
-        scope.Register("RocketLauncher", (_, _) => launcher);
-        scope.Register("Collisions.Ship.Destroy", (_, args) =>
-            new ActionCommand(() => DestroyCollidingShips((IReadOnlyList<Ship>)args[0])));
-        scope.Register("Collisions.Ship.Bounce", (_, args) =>
-            new ActionCommand(() => BounceCollidingShips((IReadOnlyList<Ship>)args[0])));
-
-        var collisionRule = config.ShipCollisionBehavior == ShipCollisionBehavior.Bounce
-            ? "Collisions.Ship.Bounce"
-            : "Collisions.Ship.Destroy";
-        scope.Register("Collisions.Ship", (active, args) => active.Resolve<ICommand>(collisionRule, args));
+        RegisterOrderHandlers();
+        RegisterCollisionHandlers(config);
+        scope.LoadCollisionRule(config);
 
         foreach (var spawn in config.InitialShips)
             AddConfiguredShip(spawn);
@@ -109,14 +102,15 @@ public sealed class Battle
         if (!ship.IsActive)
             return Reject(order, OrderResult.ShipDisabled);
 
-        return order.Kind switch
+        try
         {
-            BattleOrderKind.Move => ExecuteMove(order, ship),
-            BattleOrderKind.RotateClockwise => ExecuteRotate(order, ship, "RotateClockwise"),
-            BattleOrderKind.RotateCounterClockwise => ExecuteRotate(order, ship, "RotateCounterClockwise"),
-            BattleOrderKind.Fire => ExecuteFire(order, ship),
-            _ => ExecuteRefuel(order, ship)
-        };
+            scope.Resolve<ICommand>($"Orders.{order.Kind}", ship, order).Execute();
+            return new OrderOutcome(order, OrderResult.Executed);
+        }
+        catch (OrderRejectedException error)
+        {
+            return Reject(order, error.Reason);
+        }
     }
 
     public BattleStepResult AdvanceStep()
@@ -125,12 +119,89 @@ public sealed class Battle
             return new BattleStepResult(step, Status, WinnerPlayerId);
 
         step++;
-        MoveMeteorites();
+        AdvanceMeteorites();
         SpawnPeriodicMeteorite();
-        MoveRockets();
-        ResolveCollisions();
+        AdvanceRockets();
+        ResolveShipCollisions();
         DetermineOutcome();
         return new BattleStepResult(step, Status, WinnerPlayerId);
+    }
+
+    private void RegisterOrderHandlers()
+    {
+        scope.Register("Orders.Move", (active, args) => new ActionCommand(() =>
+        {
+            var ship = (Ship)args[0];
+            active.Resolve<ICommand>("Movement", ship.Item).Execute();
+            RecordEvent(new BattleEvent(BattleEventKind.ShipPositionChanged, ship.PlayerId, ship.Id, Position: ship.Position));
+        }));
+
+        scope.Register("Orders.RotateClockwise", (active, args) => new ActionCommand(() =>
+        {
+            var ship = (Ship)args[0];
+            active.Resolve<ICommand>("RotateClockwise", ship.Item).Execute();
+            RecordEvent(new BattleEvent(BattleEventKind.ShipDirectionChanged, ship.PlayerId, ship.Id, Position: ship.Position));
+        }));
+
+        scope.Register("Orders.RotateCounterClockwise", (active, args) => new ActionCommand(() =>
+        {
+            var ship = (Ship)args[0];
+            active.Resolve<ICommand>("RotateCounterClockwise", ship.Item).Execute();
+            RecordEvent(new BattleEvent(BattleEventKind.ShipDirectionChanged, ship.PlayerId, ship.Id, Position: ship.Position));
+        }));
+
+        scope.Register("Orders.Fire", (active, args) => new ActionCommand(() =>
+        {
+            var ship = (Ship)args[0];
+            active.Resolve<ICommand>("Fire", ship.Item).Execute();
+            var armed = active.Resolve<IArmedObjectAdapterFactory>("IArmedObject.AdapterFactory").Create(ship.Item);
+            var pending = armed.PendingRocket;
+            var rocket = new Rocket(nextObjectId++, pending.OwnerPlayerId, pending.Position, pending.Direction, config.RocketSpeed);
+            rockets.Add(rocket);
+            RecordEvent(new BattleEvent(BattleEventKind.RocketFired, ship.PlayerId, ship.Id, ObjectId: rocket.Id, Position: rocket.Position));
+        }));
+
+        scope.Register("Orders.Refuel", (active, args) => new ActionCommand(() =>
+        {
+            var ship = (Ship)args[0];
+            var order = (BattleOrder)args[1];
+            if (!config.RefuelEnabled)
+                throw new RefuelDisabledException();
+
+            if (order.TankerShipId == ship.Id
+                || !ships.TryGetValue(order.TankerShipId, out var tanker)
+                || tanker.PlayerId != order.PlayerId
+                || !tanker.IsActive
+                || !tanker.IsTanker)
+                throw new TankerUnavailableException();
+
+            var fuelBefore = ship.Fuel;
+            active.Register("FuelTransferRequest", (_, _) => new FuelTransferRequest(order.TransferAmount));
+            active.Resolve<ICommand>("Commands.TransferFuel", ship.Item, tanker.Item).Execute();
+            var transferred = ship.Fuel - fuelBefore;
+            RecordEvent(new BattleEvent(BattleEventKind.FuelTransferred, ship.PlayerId, ship.Id, tanker.Id, Amount: transferred));
+        }));
+    }
+
+    private void RegisterCollisionHandlers(BattleConfig battleConfig)
+    {
+        scope.Register("Collisions.Ship.Destroy", (_, args) =>
+            new DestroyCollidingShipsCommand((IReadOnlyList<Ship>)args[0], DisableShip, RecordEvent));
+
+        scope.Register("Collisions.Ship.Bounce", (active, args) =>
+            new BounceCollidingShipsCommand(
+                (IReadOnlyList<Ship>)args[0],
+                ships.Values.Where(ship => ship.IsActive).ToArray(),
+                field,
+                active,
+                rotation,
+                RecordEvent));
+
+        if (battleConfig.CollisionStrategies is not null)
+        {
+            foreach (var (key, factory) in battleConfig.CollisionStrategies)
+                scope.Register(key, (_, args) => factory((IReadOnlyList<Ship>)args[0]));
+        }
     }
 
     private Ship AddConfiguredShip(ShipSpawn spawn)
@@ -146,94 +217,13 @@ public sealed class Battle
         return ship;
     }
 
-    private OrderOutcome ExecuteMove(BattleOrder order, Ship ship)
-    {
-        var movement = scope.Resolve<ICommand>("Movement", ship.Item);
-        try
-        {
-            movement.Execute();
-        }
-        catch (InsufficientFuelException)
-        {
-            return Reject(order, OrderResult.InsufficientFuel);
-        }
-        catch (OutsideBattlefieldException)
-        {
-            return Reject(order, OrderResult.OutsideBattlefield);
-        }
-
-        RecordEvent(new BattleEvent(BattleEventKind.ShipPositionChanged, ship.PlayerId, ship.Id, Position: ship.Position));
-        return new OrderOutcome(order, OrderResult.Executed);
-    }
-
-    private OrderOutcome ExecuteRotate(BattleOrder order, Ship ship, string rule)
-    {
-        scope.Resolve<ICommand>(rule, ship.Item).Execute();
-        RecordEvent(new BattleEvent(BattleEventKind.ShipDirectionChanged, ship.PlayerId, ship.Id, Position: ship.Position));
-        return new OrderOutcome(order, OrderResult.Executed);
-    }
-
-    private OrderOutcome ExecuteFire(BattleOrder order, Ship ship)
-    {
-        var fire = scope.Resolve<ICommand>("Fire", ship.Item);
-        try
-        {
-            fire.Execute();
-        }
-        catch (InsufficientRocketsException)
-        {
-            return Reject(order, OrderResult.InsufficientRockets);
-        }
-
-        var rocket = lastSpawnedRocket!;
-        RecordEvent(new BattleEvent(BattleEventKind.RocketFired, ship.PlayerId, ship.Id, ObjectId: rocket.Id, Position: rocket.Position));
-        return new OrderOutcome(order, OrderResult.Executed);
-    }
-
-    private OrderOutcome ExecuteRefuel(BattleOrder order, Ship ship)
-    {
-        if (!config.RefuelEnabled)
-            return Reject(order, OrderResult.RefuelDisabled);
-
-        if (order.TankerShipId == ship.Id
-            || !ships.TryGetValue(order.TankerShipId, out var tanker)
-            || tanker.PlayerId != order.PlayerId
-            || !tanker.IsActive
-            || !tanker.IsTanker)
-            return Reject(order, OrderResult.TankerUnavailable);
-
-        var fuelBefore = ship.Fuel;
-        try
-        {
-            scope.Resolve<ICommand>("Commands.TransferFuel", ship.Item, tanker.Item, order.TransferAmount).Execute();
-        }
-        catch (InvalidRefuelAmountException)
-        {
-            return Reject(order, OrderResult.InvalidRefuelAmount);
-        }
-        catch (InsufficientFuelException)
-        {
-            return Reject(order, OrderResult.InsufficientFuel);
-        }
-
-        var transferred = ship.Fuel - fuelBefore;
-        RecordEvent(new BattleEvent(BattleEventKind.FuelTransferred, ship.PlayerId, ship.Id, tanker.Id, Amount: transferred));
-        return new OrderOutcome(order, OrderResult.Executed);
-    }
-
-    private Rocket SpawnRocket(int ownerPlayerId, Vector2D position, double direction)
-    {
-        var rocket = new Rocket(nextObjectId++, ownerPlayerId, position, direction, config.RocketSpeed);
-        rockets.Add(rocket);
-        lastSpawnedRocket = rocket;
-        return rocket;
-    }
-
-    private void MoveMeteorites()
+    private void AdvanceMeteorites()
     {
         for (var i = meteorites.Count - 1; i >= 0; i--)
         {
             var meteorite = meteorites[i];
+            var start = meteorite.Position;
+            var velocity = meteorite.Velocity;
             try
             {
                 scope.Resolve<ICommand>("StraightMove", meteorite.Item).Execute();
@@ -243,6 +233,9 @@ public sealed class Battle
             {
                 meteorites.RemoveAt(i);
             }
+
+            foreach (var cell in EnumerateStepCells(start, velocity))
+                HitShipsWithMeteorite(meteorite.Id, cell);
         }
     }
 
@@ -256,13 +249,50 @@ public sealed class Battle
         var meteorite = new Meteorite(nextObjectId++, spawn.Position, spawn.Direction, config.MeteoriteSpeed);
         meteorites.Add(meteorite);
         RecordEvent(new BattleEvent(BattleEventKind.MeteoriteSpawned, ObjectId: meteorite.Id, Position: meteorite.Position));
+        HitShipsWithMeteorite(meteorite.Id, meteorite.Position);
     }
 
-    private void MoveRockets()
+    private void HitShipsWithMeteorite(int meteoriteId, Vector2D cell)
+    {
+        var hitShips = ships.Values.Where(ship => ship.IsActive && ship.Position == cell).ToArray();
+        if (hitShips.Length == 0)
+            return;
+
+        RecordEvent(new BattleEvent(BattleEventKind.CollisionDetected, ObjectId: meteoriteId, Position: cell));
+        foreach (var ship in hitShips)
+            DisableShip(ship);
+    }
+
+    private void AdvanceRockets()
     {
         for (var i = rockets.Count - 1; i >= 0; i--)
         {
             var rocket = rockets[i];
+            var start = rocket.Position;
+            var velocity = rocket.Velocity;
+            var hit = false;
+
+            foreach (var cell in EnumerateStepCells(start, velocity))
+            {
+                var hitShips = ships.Values
+                    .Where(ship => ship.IsActive
+                        && ship.Position == cell
+                        && (config.AllowFriendlyFire || ship.PlayerId != rocket.OwnerPlayerId))
+                    .ToArray();
+                if (hitShips.Length == 0)
+                    continue;
+
+                rockets.RemoveAt(i);
+                RecordEvent(new BattleEvent(BattleEventKind.CollisionDetected, ObjectId: rocket.Id, Position: cell));
+                foreach (var ship in hitShips)
+                    DisableShip(ship);
+                hit = true;
+                break;
+            }
+
+            if (hit)
+                continue;
+
             try
             {
                 scope.Resolve<ICommand>("StraightMove", rocket.Item).Execute();
@@ -274,40 +304,14 @@ public sealed class Battle
         }
     }
 
-    private void ResolveCollisions()
+    private static IEnumerable<Vector2D> EnumerateStepCells(Vector2D start, Vector2D velocity)
     {
-        ResolveRocketCollisions();
-        ResolveMeteoriteCollisions();
-        ResolveShipCollisions();
-    }
-
-    private void ResolveRocketCollisions()
-    {
-        for (var i = rockets.Count - 1; i >= 0; i--)
+        var steps = Math.Max(Math.Abs(velocity.X), Math.Abs(velocity.Y));
+        for (var s = 1; s <= steps; s++)
         {
-            var rocket = rockets[i];
-            var hitShips = ships.Values.Where(ship => ship.IsActive && ship.Position == rocket.Position).ToArray();
-            if (hitShips.Length == 0)
-                continue;
-
-            rockets.RemoveAt(i);
-            RecordEvent(new BattleEvent(BattleEventKind.CollisionDetected, ObjectId: rocket.Id, Position: rocket.Position));
-            foreach (var ship in hitShips)
-                DisableShip(ship);
-        }
-    }
-
-    private void ResolveMeteoriteCollisions()
-    {
-        foreach (var meteorite in meteorites)
-        {
-            var hitShips = ships.Values.Where(ship => ship.IsActive && ship.Position == meteorite.Position).ToArray();
-            if (hitShips.Length == 0)
-                continue;
-
-            RecordEvent(new BattleEvent(BattleEventKind.CollisionDetected, ObjectId: meteorite.Id, Position: meteorite.Position));
-            foreach (var ship in hitShips)
-                DisableShip(ship);
+            var x = start.X + (int)Math.Round(velocity.X * (s / (double)steps));
+            var y = start.Y + (int)Math.Round(velocity.Y * (s / (double)steps));
+            yield return new Vector2D(x, y);
         }
     }
 
@@ -322,31 +326,6 @@ public sealed class Battle
 
         foreach (var group in collidingGroups)
             scope.Resolve<ICommand>("Collisions.Ship", (object)group).Execute();
-    }
-
-    private void DestroyCollidingShips(IReadOnlyList<Ship> collidingShips)
-    {
-        RecordEvent(new BattleEvent(BattleEventKind.CollisionDetected, Position: collidingShips[0].Position));
-        foreach (var ship in collidingShips)
-            DisableShip(ship);
-    }
-
-    private void BounceCollidingShips(IReadOnlyList<Ship> collidingShips)
-    {
-        RecordEvent(new BattleEvent(BattleEventKind.CollisionDetected, Position: collidingShips[0].Position));
-        foreach (var ship in collidingShips)
-        {
-            ship.Item.SetValue(nameof(Ship.Direction), ship.Direction + Math.PI);
-            RecordEvent(new BattleEvent(BattleEventKind.ShipDirectionChanged, ship.PlayerId, ship.Id, Position: ship.Position));
-            try
-            {
-                scope.Resolve<ICommand>("StraightMove", ship.Item).Execute();
-                RecordEvent(new BattleEvent(BattleEventKind.ShipPositionChanged, ship.PlayerId, ship.Id, Position: ship.Position));
-            }
-            catch (OutsideBattlefieldException)
-            {
-            }
-        }
     }
 
     private void DisableShip(Ship ship)
