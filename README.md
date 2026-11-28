@@ -1,6 +1,6 @@
 # Space Battle
 
-Учебный серверный проект по объектно-ориентированному анализу и проектированию на C#/.NET. Однопоточное ядро принимает в очередь приказы движения, перемещает корабль на двумерном поле и возвращает результат обработки. Сценарий вызывается напрямую из модульных тестов. [Задачи и критерии готовности](BACKLOG.md)
+Учебный серверный проект по объектно-ориентированному анализу и проектированию на C#/.NET (ТЗ №1). Включает однопоточное ядро боя с очередью приказов, кодогенерацию адаптеров и регистраций IoC, конфигурируемые правила движения и столкновений, регистрацию игроков, проверку и изолированный запуск C#/.NET-программ, рейтинговый подбор с правом отказа, пересчёт рейтинга Elo, историю встреч, наблюдение за боем и сквозной сценарный тест. [Задачи и критерии готовности](BACKLOG.md)
 
 ## Требования
 
@@ -20,16 +20,49 @@
 dotnet restore
 dotnet build
 dotnet test
-dotnet test --collect "XPlat Code Coverage"
+dotnet test --no-build --logger trx --results-directory TestResults \
+  --collect "XPlat Code Coverage;Format=cobertura;IncludeTestAssembly=false;ExcludeByFile=**/tests/**"
+python3 .github/scripts/check_coverage.py TestResults
 ```
 
-Coverlet сохраняет отчёт `coverage.cobertura.xml` в `tests/SpaceBattle.UnitTests/TestResults/`. Критерий проекта — 100% покрытия исполняемых строк и измеряемых веток. Тесты добавляются вместе с реализацией каждой задачи.
+Критерий проекта — 100% покрытия исполняемых строк и измеряемых веток по проектам `src/SpaceBattle.Core` и `tools/SpaceBattle.AdapterGenerator` в одном отчёте Cobertura.
+
+## Сквозной сценарий и демонстрация на защите
+
+Точная команда запуска сквозного сценария полного боя (регистрация и вход двух игроков, загрузка и допуск C#/.NET-программ, выбор правил, подбор, запуск закреплённых версий, бой через очередь приказов до заранее известного результата, статистика, история, пересчёт Elo и наблюдение):
+
+```sh
+dotnet test --filter "FullyQualifiedName~EndToEndBattleTests.FullLifecycleScriptedBattleReachesPredeterminedOutcome"
+```
+
+Отдельные тесты для демонстрации изменяемых требований ТЗ №1 и ключевых сценариев на защите:
+
+- **Изменение правил движения через JSON и топливные настройки без пересборки**:
+  ```sh
+  dotnet test --filter "FullyQualifiedName~MovementRulesTests.BattlesInTheSameProcessExecuteTheirJsonOrder|FullyQualifiedName~BattleTests.BattlesResolveTheSameMovementKeyWithSeparateFuelRules"
+  ```
+- **Переключение столкновения кораблей с уничтожения на отскок через конфигурацию**:
+  ```sh
+  dotnet test --filter "FullyQualifiedName~BattleMechanicsTests.SwitchesShipCollisionBetweenDestroyAndBounceUsingOnlyConfiguration"
+  ```
+- **Объект со скоростью ниже скорости корабля через конфигурацию (метеорит)**:
+  ```sh
+  dotnet test --filter "FullyQualifiedName~BattleMechanicsTests.SpawnsMeteoritesPeriodicallyMovesThemSlowerThanShipsAndDeterminesWinner"
+  ```
+- **Предложение и отказ при разрыве рейтингов 50% с возвратом в подбор**:
+  ```sh
+  dotnet test --filter "FullyQualifiedName~MatchmakingAndServerTests.OffersProposalOnFiftyPercentRatingGapAndReturnsActivePlayersAfterDecline"
+  ```
+- **Наблюдение за боем (начальный снимок, обновления, отписка и изоляция боёв)**:
+  ```sh
+  dotnet test --filter "FullyQualifiedName~ObservationAndRatingTests.ObserverReceivesSnapshotAndIsolatedUpdatesUntilUnsubscribe"
+  ```
 
 ## Проверка в GitHub Actions
 
-Проверка **Tests and coverage** запускается при push в `main`, а также при открытии, обновлении и переоткрытии PR в `main`. Откройте вкладку **Checks** в PR, выберите эту проверку и разверните шаг **Check application coverage**. В журнале появятся счётчики строк и веток приложения или сообщение, что покрытие пустого каркаса пока не измеряется.
+Проверка **Tests and coverage** запускается при push в `main`, а также при открытии, обновлении и переоткрытии PR в `main`. Откройте вкладку **Checks** в PR, выберите эту проверку и разверните шаг **Check application coverage**. В журнале появятся счётчики строк и веток для `src/` и `tools/SpaceBattle.AdapterGenerator/`.
 
-Когда в `src/` появится код приложения, проверка потребует хотя бы один выполненный тест по TRX и отчёт Cobertura с измеряемыми строками приложения. Строки и ветки проверяются отдельно по абсолютным счётчикам. Допускается `0/0` веток, если отчёт содержит измеряемые строки. Покрытие тестового кода исключается.
+Проверка требует хотя бы один выполненный тест по TRX и единый отчёт Cobertura с измеряемыми строками обоих проектов. Строки и ветки проверяются отдельно по абсолютным счётчикам (100% строк и 100% веток). Допускается `0/0` веток, если у проекта есть измеряемые строки. Покрытие тестового кода исключается.
 
 После первого успешного запуска откройте **Settings → Branches** в репозитории и создайте или отредактируйте правило защиты для `main`. Включите **Require status checks to pass before merging**, найдите **Tests and coverage** и сохраните правило. [Инструкция GitHub по защите веток](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/managing-a-branch-protection-rule#creating-a-branch-protection-rule)
 
