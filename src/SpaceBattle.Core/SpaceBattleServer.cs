@@ -2,9 +2,9 @@ namespace SpaceBattle.Core;
 
 public sealed class SpaceBattleServer
 {
-    private const int EloKFactor = 32;
-
     private readonly IProgramRuntime runtime;
+    private readonly IRatingCalculator ratingCalculator;
+    private readonly IRatingGapPolicy ratingGapPolicy;
     private readonly Dictionary<int, PlayerRecord> players = new();
     private readonly Dictionary<string, int> playerIdsByLogin = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<Guid, AuthSession> sessions = new();
@@ -12,6 +12,7 @@ public sealed class SpaceBattleServer
     private readonly Dictionary<string, RuleSet> ruleSets = new(StringComparer.Ordinal);
     private readonly Dictionary<int, HashSet<string>> selectedRules = new();
     private readonly Dictionary<int, MatchmakingEntry> activeEntries = new();
+    private readonly HashSet<(int MinId, int MaxId)> declinedPairs = [];
     private readonly Dictionary<int, ProposalState> proposals = new();
     private readonly Dictionary<int, BattleHost> battles = new();
     private readonly Dictionary<int, BattleResultRecord> results = new();
@@ -22,9 +23,14 @@ public sealed class SpaceBattleServer
     private int nextProposalId = 1;
     private int nextBattleId = 1;
 
-    public SpaceBattleServer(IProgramRuntime? runtime = null)
+    public SpaceBattleServer(
+        IProgramRuntime? runtime = null,
+        IRatingCalculator? ratingCalculator = null,
+        IRatingGapPolicy? ratingGapPolicy = null)
     {
         this.runtime = runtime ?? new CSharpProgramRuntime();
+        this.ratingCalculator = ratingCalculator ?? new EloRatingCalculator();
+        this.ratingGapPolicy = ratingGapPolicy ?? new RatioRatingGapPolicy();
     }
 
     public void RegisterRuleSet(RuleSet ruleSet)
@@ -101,6 +107,7 @@ public sealed class SpaceBattleServer
             throw new InvalidOperationException("Player must select allowed rules before activating participation.");
 
         var version = ResolveAdmittedVersion(playerId, programVersionId);
+        ClearDeclinedPairs(playerId);
         activeEntries[playerId] = new MatchmakingEntry(
             playerId,
             version.VersionId,
@@ -111,6 +118,7 @@ public sealed class SpaceBattleServer
     {
         var playerId = RequirePlayerId(session);
         activeEntries.Remove(playerId);
+        ClearDeclinedPairs(playerId);
         foreach (var proposal in proposals.Values.Where(p => p.Status == ProposalStatus.Pending && p.Involves(playerId)))
             proposal.Status = ProposalStatus.Cancelled;
     }
@@ -142,6 +150,7 @@ public sealed class SpaceBattleServer
                     first,
                     second,
                     ruleSets[commonRuleId],
+                    declinedPairs.Contains(PairKey(first.PlayerId, second.PlayerId)),
                     CountPreviousMatches(first.PlayerId, second.PlayerId),
                     Math.Abs(players[first.PlayerId].Rating - players[second.PlayerId].Rating));
 
@@ -153,7 +162,7 @@ public sealed class SpaceBattleServer
         if (best is null)
             return new MatchmakingOutcome(MatchmakingKind.NoMatch, null, null);
 
-        if (RequiresProposal(best.RuleSet, players[best.First.PlayerId].Rating, players[best.Second.PlayerId].Rating))
+        if (ratingGapPolicy.RequiresProposal(best.RuleSet, players[best.First.PlayerId].Rating, players[best.Second.PlayerId].Rating))
         {
             var proposal = new ProposalState(
                 nextProposalId++,
@@ -208,6 +217,7 @@ public sealed class SpaceBattleServer
             throw new InvalidOperationException("Proposal is not pending for this player.");
 
         proposal.Status = ProposalStatus.Declined;
+        declinedPairs.Add(PairKey(proposal.Player1Id, proposal.Player2Id));
         return proposal.ToModel();
     }
 
@@ -228,9 +238,18 @@ public sealed class SpaceBattleServer
         if (host.State != AssignedBattleState.Assigned)
             throw new InvalidOperationException("Battle has already been started.");
 
-        var battle = new Battle(host.PinnedConfig);
         var player1Launch = runtime.Launch(host.Player1Version.Language, host.Player1Version.SourceCode);
+        if (!player1Launch.Succeeded)
+            throw new InvalidOperationException($"Failed to start player 1 program: {string.Join("; ", player1Launch.Errors)}");
+
         var player2Launch = runtime.Launch(host.Player2Version.Language, host.Player2Version.SourceCode);
+        if (!player2Launch.Succeeded)
+        {
+            player1Launch.Session!.Dispose();
+            throw new InvalidOperationException($"Failed to start player 2 program: {string.Join("; ", player2Launch.Errors)}");
+        }
+
+        var battle = new Battle(host.PinnedConfig);
         host.Start(battle, player1Launch.Session!, player2Launch.Session!);
         return battle.GetSnapshot();
     }
@@ -256,8 +275,8 @@ public sealed class SpaceBattleServer
         var eventCursor = battle.Events.Count;
         var snapshot = battle.GetSnapshot();
 
-        SubmitProgramOrders(battle, host.Player1Session!.DecideOrders(host.Player1Id, snapshot));
-        SubmitProgramOrders(battle, host.Player2Session!.DecideOrders(host.Player2Id, snapshot));
+        SubmitProgramOrders(host, battle, host.Player1Id, host.Player1Session!, snapshot);
+        SubmitProgramOrders(host, battle, host.Player2Id, host.Player2Session!, snapshot);
 
         while (battle.ProcessNextCommand() is { } outcome)
         {
@@ -311,14 +330,15 @@ public sealed class SpaceBattleServer
         var rating1Before = player1.Rating;
         var rating2Before = player2.Rating;
 
-        var score1 = battle.Status == BattleStatus.Draw
-            ? 0.5
-            : battle.WinnerPlayerId == host.Player1Id ? 1.0 : 0.0;
-        var expected1 = 1.0 / (1.0 + Math.Pow(10.0, (rating2Before - rating1Before) / 400.0));
-        var delta1 = (int)Math.Round(EloKFactor * (score1 - expected1));
+        var (rating1After, rating2After) = ratingCalculator.Calculate(
+            rating1Before,
+            rating2Before,
+            battle.Status,
+            battle.WinnerPlayerId,
+            host.Player1Id);
 
-        player1.Rating = Math.Max(0, rating1Before + delta1);
-        player2.Rating = Math.Max(0, rating2Before - delta1);
+        player1.Rating = rating1After;
+        player2.Rating = rating2After;
 
         if (battle.Status == BattleStatus.Draw)
         {
@@ -368,6 +388,20 @@ public sealed class SpaceBattleServer
             .ThenBy(player => player.PlayerId)
             .Select(player => new LeaderboardEntry(player.PlayerId, player.Login, player.Rating, player.Wins, player.Losses, player.Draws))
             .ToArray();
+
+    internal int CountPreviousMatches(int firstPlayerId, int secondPlayerId)
+    {
+        var (min, max) = PairKey(firstPlayerId, secondPlayerId);
+        return history.Count(record =>
+            Math.Min(record.Player1Id, record.Player2Id) == min
+            && Math.Max(record.Player1Id, record.Player2Id) == max);
+    }
+
+    private static (int MinId, int MaxId) PairKey(int firstPlayerId, int secondPlayerId) =>
+        (Math.Min(firstPlayerId, secondPlayerId), Math.Max(firstPlayerId, secondPlayerId));
+
+    private void ClearDeclinedPairs(int playerId) =>
+        declinedPairs.RemoveWhere(pair => pair.MinId == playerId || pair.MaxId == playerId);
 
     private int RequirePlayerId(AuthSession session)
     {
@@ -439,22 +473,6 @@ public sealed class SpaceBattleServer
             ?? throw new InvalidOperationException("Player has no admitted program version.");
     }
 
-    private int CountPreviousMatches(int firstPlayerId, int secondPlayerId) =>
-        history.Count(record => record.Player1Id == firstPlayerId && record.Player2Id == secondPlayerId);
-
-    private static bool RequiresProposal(RuleSet ruleSet, int firstRating, int secondRating)
-    {
-        if (!ruleSet.AllowDeclineOnRatingGap)
-            return false;
-
-        var higher = Math.Max(firstRating, secondRating);
-        if (higher == 0)
-            return false;
-
-        var lower = Math.Min(firstRating, secondRating);
-        return (higher - lower) / (double)higher >= ruleSet.MaxRatingGapRatio;
-    }
-
     private BattleHost AssignBattle(
         RuleSet ruleSet,
         int player1Id,
@@ -476,9 +494,31 @@ public sealed class SpaceBattleServer
         return host;
     }
 
-    private static void SubmitProgramOrders(Battle battle, IReadOnlyList<BattleOrder> decidedOrders)
+    private static void SubmitProgramOrders(
+        BattleHost host,
+        Battle battle,
+        int playerId,
+        IPlayerProgramSession session,
+        BattleSnapshot snapshot)
     {
-        foreach (var order in decidedOrders)
+        IReadOnlyList<BattleOrder>? decided;
+        try
+        {
+            decided = session.DecideOrders(playerId, snapshot);
+        }
+        catch
+        {
+            host.RejectedOrders++;
+            return;
+        }
+
+        if (decided is null)
+        {
+            host.RejectedOrders++;
+            return;
+        }
+
+        foreach (var order in decided)
             battle.Submit(order);
     }
 
@@ -513,13 +553,16 @@ public sealed class SpaceBattleServer
         MatchmakingEntry First,
         MatchmakingEntry Second,
         RuleSet RuleSet,
+        bool PreviouslyDeclined,
         int PreviousMatches,
         int RatingDiff)
     {
         public bool IsBetterThan(MatchCandidate other) =>
-            PreviousMatches != other.PreviousMatches
-                ? PreviousMatches < other.PreviousMatches
-                : RatingDiff < other.RatingDiff;
+            PreviouslyDeclined != other.PreviouslyDeclined
+                ? !PreviouslyDeclined
+                : PreviousMatches != other.PreviousMatches
+                    ? PreviousMatches < other.PreviousMatches
+                    : RatingDiff < other.RatingDiff;
     }
 
     private sealed class ProposalState(

@@ -31,10 +31,14 @@ public sealed record BattleConfig
     public int? MovementFuelCost { get; init; }
     public string? MovementJson { get; init; }
     public int? RocketAmmoCost { get; init; } = 1;
+    public bool AllowFriendlyFire { get; init; }
     public bool RefuelEnabled { get; init; }
     public int MaxFuelTransfer { get; init; } = 1;
     public int? MeteoriteSpawnPeriod { get; init; }
     public IReadOnlyList<MeteoriteSpawn> MeteoriteSpawns { get; init; } = [];
     public ShipCollisionBehavior ShipCollisionBehavior { get; init; } = ShipCollisionBehavior.Destroy;
+    public string? ShipCollisionRuleKey { get; init; }
+    public IReadOnlyDictionary<string, string>? RuleConfigs { get; init; }
+    public IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? CollisionStrategies { get; init; }
     public IReadOnlyList<ShipSpawn> InitialShips { get; init; } = [];
 }
