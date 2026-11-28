@@ -7,10 +7,10 @@ public sealed class Battle
     private readonly Dictionary<int, Ship> ships = new();
     private readonly Queue<MovementOrder> orders = new();
 
-    public Battle(int width, int height, int? movementFuelCost = null, string? movementJson = null)
+    public Battle(int width, int height, int? movementFuelCost = null)
     {
         field = new Battlefield(width, height);
-        scope = new BattleScope(field, movementFuelCost, movementJson);
+        scope = new BattleScope(field, movementFuelCost);
     }
 
     public Ship AddShip(int shipId, int playerId, Vector2D position, Vector2D velocity, int fuel)
@@ -36,7 +36,7 @@ public sealed class Battle
         if (ship.PlayerId != order.PlayerId)
             return (order, OrderResult.ShipNotOwnedByPlayer);
 
-        var movement = scope.Resolve<ICommand>("Movement", ship.Item);
+        var movement = scope.Resolve("Movement", ship);
         try
         {
             movement.Execute();

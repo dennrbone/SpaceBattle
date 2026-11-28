@@ -1,20 +1,11 @@
 namespace SpaceBattle.Core;
 
-[GenerateAdapter]
-public interface IMovingObject
+internal interface IMovingObject
 {
     Vector2D Position { get; set; }
-
-    [Computed]
     Vector2D Velocity { get; }
 }
 
-public interface IMovingObjectAdapterFactory
-{
-    IMovingObject Create(IGameItem item);
-}
-
-[GenerateCommand]
 internal sealed class Move(IMovingObject target, Battlefield field) : ICommand
 {
     public void Execute()
@@ -30,25 +21,18 @@ internal sealed class Move(IMovingObject target, Battlefield field) : ICommand
     }
 }
 
-internal sealed class CheckFuel(IGameItem item, int cost) : ICommand
+internal sealed class CheckFuel(Ship ship, int cost) : ICommand
 {
     public void Execute()
     {
-        if ((int)item.GetValue(nameof(Ship.Fuel)) < cost)
+        if (ship.Fuel < cost)
             throw new InsufficientFuelException();
     }
 }
 
-internal sealed class BurnFuel(IGameItem item, int cost) : ICommand
+internal sealed class BurnFuel(Ship ship, int cost) : ICommand
 {
-    public void Execute()
-    {
-        var fuel = (int)item.GetValue(nameof(Ship.Fuel));
-        if (fuel < cost)
-            throw new InsufficientFuelException();
-
-        item.SetValue(nameof(Ship.Fuel), fuel - cost);
-    }
+    public void Execute() => ship.Fuel -= cost;
 }
 
 internal sealed class InsufficientFuelException() : Exception("The ship has insufficient fuel.")

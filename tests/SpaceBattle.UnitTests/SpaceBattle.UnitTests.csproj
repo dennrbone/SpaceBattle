@@ -20,16 +20,6 @@
 
   <ItemGroup>
     <ProjectReference Include="../../src/SpaceBattle.Core/SpaceBattle.Core.csproj" />
-    <ProjectReference Include="../../tools/SpaceBattle.AdapterGenerator/SpaceBattle.AdapterGenerator.csproj" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <Reference Include="Microsoft.CodeAnalysis">
-      <HintPath>$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.dll</HintPath>
-    </Reference>
-    <Reference Include="Microsoft.CodeAnalysis.CSharp">
-      <HintPath>$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll</HintPath>
-    </Reference>
   </ItemGroup>
 
 </Project>
