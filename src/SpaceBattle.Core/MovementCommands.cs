@@ -4,26 +4,6 @@ using SpaceBattle.Core;
 
 namespace SpaceBattle.Core;
 
-[GenerateAdapter]
-public interface IMovingObject
-{
-    Vector2D Position { get; set; }
-
-    [Computed]
-    Vector2D Velocity { get; }
-}
-
-public interface IMovingObjectAdapterFactory
-{
-    IMovingObject Create(IGameItem item);
-}
-
-[GenerateAdapter]
-public interface IFuelTank
-{
-    int Fuel { get; set; }
-}
-
 internal readonly record struct MovementFuelCost(int Amount);
 
 internal readonly record struct FuelTransferRequest(int Amount);
