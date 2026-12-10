@@ -7,7 +7,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="Templates/*.cs.tmpl"
+    <EmbeddedResource Include="Templates/*.txt"
                       WithCulture="false"
                       LogicalName="SpaceBattle.AdapterGenerator.Templates.%(Filename)%(Extension)" />
     <Reference Include="Microsoft.CodeAnalysis">

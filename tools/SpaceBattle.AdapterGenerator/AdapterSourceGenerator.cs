@@ -195,7 +195,7 @@ public sealed class AdapterSourceGenerator : IIncrementalGenerator
     private static string ReadTemplate(string name)
     {
         using var stream = typeof(AdapterSourceGenerator).Assembly.GetManifestResourceStream(
-            $"SpaceBattle.AdapterGenerator.Templates.{name}.cs.tmpl")!;
+            $"SpaceBattle.AdapterGenerator.Templates.{name}.txt")!;
         using var reader = new StreamReader(stream);
         return reader.ReadToEnd().TrimEnd();
     }
