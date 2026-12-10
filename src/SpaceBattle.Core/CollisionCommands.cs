@@ -54,9 +54,8 @@ internal sealed class BounceCollidingShipsCommand(
             if (field.Contains(preferredX, preferredY))
             {
                 var preferred = new Vector2D((int)preferredX, (int)preferredY);
-                if (!occupied.Contains(preferred))
+                if (!occupied.Contains(preferred) && scope.TryMoveStraight(ship.Item))
                 {
-                    scope.Resolve<ICommand>("StraightMove", ship.Item).Execute();
                     occupied.Add(preferred);
                     recordEvent(new BattleEvent(BattleEventKind.ShipPositionChanged, ship.PlayerId, ship.Id, Position: ship.Position));
                     continue;

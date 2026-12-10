@@ -226,7 +226,7 @@ public sealed class Battle
             var velocity = meteorite.Velocity;
             try
             {
-                scope.Resolve<ICommand>("StraightMove", meteorite.Item).Execute();
+                scope.TryMoveStraight(meteorite.Item);
                 RecordEvent(new BattleEvent(BattleEventKind.MeteoriteMoved, ObjectId: meteorite.Id, Position: meteorite.Position));
             }
             catch (OutsideBattlefieldException)
@@ -295,7 +295,7 @@ public sealed class Battle
 
             try
             {
-                scope.Resolve<ICommand>("StraightMove", rocket.Item).Execute();
+                scope.TryMoveStraight(rocket.Item);
             }
             catch (OutsideBattlefieldException)
             {
@@ -413,5 +413,6 @@ public enum OrderResult
     InsufficientRockets,
     RefuelDisabled,
     TankerUnavailable,
-    InvalidRefuelAmount
+    InvalidRefuelAmount,
+    ShipNotMoving
 }

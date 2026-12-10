@@ -67,6 +67,19 @@ internal sealed class BattleScope
 
     public T Resolve<T>(string key, params object[] args) => (T)FindFactory(key)(this, args);
 
+    internal bool TryMoveStraight(IGameItem item)
+    {
+        try
+        {
+            Resolve<ICommand>("StraightMove", item).Execute();
+            return true;
+        }
+        catch (ShipNotMovingException)
+        {
+            return false;
+        }
+    }
+
     internal void Register(string key, Factory factory) =>
         Resolve<ICommand>("Ioc.Register", key, factory).Execute();
 
@@ -170,6 +183,9 @@ internal sealed class BattleScope
         {
             if (key is null || !key.StartsWith(requiredPrefix, StringComparison.Ordinal) || !IsRegistered(key))
                 throw new FormatException($"{ruleName} contains unknown operation '{key ?? "null"}'.");
+
+            if (ruleName == "Movement" && key is not ("Commands.Move" or "Commands.CheckFuel" or "Commands.BurnFuel"))
+                throw new FormatException($"{ruleName} does not allow operation '{key}'.");
         }
 
         if (requiredCommand is not null)
