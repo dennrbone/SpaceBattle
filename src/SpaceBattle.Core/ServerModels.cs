@@ -113,11 +113,6 @@ public sealed record BattleUpdate(
     BattleSnapshot Snapshot,
     IReadOnlyList<BattleEvent> NewEvents);
 
-public interface IBattleObserver
-{
-    void OnUpdate(BattleUpdate update);
-}
-
 public sealed class BattleSubscription : IDisposable
 {
     private Action? unsubscribe;

@@ -1,13 +1,5 @@
 namespace SpaceBattle.Core;
 
-[GenerateAdapter]
-public interface IRotatableObject
-{
-    double BaseDirection { get; }
-    int DirectionStep { get; set; }
-    double Direction { get; set; }
-}
-
 [GenerateCommand]
 internal sealed class RotateClockwise(IRotatableObject target, RotationSettings settings) : ICommand
 {
@@ -32,26 +24,11 @@ internal sealed class RotateCounterClockwise(IRotatableObject target, RotationSe
 
 public readonly record struct PendingRocket(int OwnerPlayerId, Vector2D Position, double Direction);
 
-[GenerateAdapter]
-public interface IArmedObject
-{
-    int PlayerId { get; }
-    Vector2D Position { get; }
-    double Direction { get; }
-    PendingRocket PendingRocket { get; set; }
-}
-
 [GenerateCommand]
 internal sealed class FireRocket(IArmedObject shooter) : ICommand
 {
     public void Execute() =>
         shooter.PendingRocket = new PendingRocket(shooter.PlayerId, shooter.Position, shooter.Direction);
-}
-
-[GenerateAdapter]
-public interface IRocketMagazine
-{
-    int Rockets { get; set; }
 }
 
 internal readonly record struct RocketAmmoCost(int Amount);

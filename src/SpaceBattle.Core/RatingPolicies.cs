@@ -1,15 +1,5 @@
 namespace SpaceBattle.Core;
 
-public interface IRatingCalculator
-{
-    (int Player1Rating, int Player2Rating) Calculate(
-        int player1Rating,
-        int player2Rating,
-        BattleStatus outcome,
-        int? winnerPlayerId,
-        int player1Id);
-}
-
 public sealed class EloRatingCalculator(int kFactor = 32) : IRatingCalculator
 {
     public (int Player1Rating, int Player2Rating) Calculate(
@@ -26,11 +16,6 @@ public sealed class EloRatingCalculator(int kFactor = 32) : IRatingCalculator
         var delta1 = (int)Math.Round(kFactor * (score1 - expected1));
         return (Math.Max(0, player1Rating + delta1), Math.Max(0, player2Rating - delta1));
     }
-}
-
-public interface IRatingGapPolicy
-{
-    bool RequiresProposal(RuleSet ruleSet, int firstRating, int secondRating);
 }
 
 public sealed class RatioRatingGapPolicy : IRatingGapPolicy

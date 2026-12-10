@@ -5,13 +5,6 @@ using Microsoft.CodeAnalysis.CSharp;
 
 namespace SpaceBattle.Core;
 
-public interface IPlayerProgram
-{
-    IReadOnlyList<BattleOrder> DecideOrders(int playerId, BattleSnapshot snapshot);
-}
-
-public interface IPlayerProgramSession : IPlayerProgram, IDisposable;
-
 public sealed record ProgramLaunchResult(
     bool Succeeded,
     IPlayerProgramSession? Session,
@@ -22,12 +15,6 @@ public sealed record ProgramLaunchResult(
 
     public static ProgramLaunchResult Failure(IReadOnlyList<string> errors) =>
         new(false, null, errors);
-}
-
-public interface IProgramRuntime
-{
-    IReadOnlySet<string> SupportedLanguages { get; }
-    ProgramLaunchResult Launch(string language, string sourceCode);
 }
 
 public sealed class CSharpProgramRuntime : IProgramRuntime

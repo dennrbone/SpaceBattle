@@ -40,12 +40,16 @@ public class AdapterGeneratorTests
         Assert.Empty(driverResult.Diagnostics);
         Assert.DoesNotContain(outputCompilation.GetDiagnostics(), diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
 
-        var generatedTexts = driverResult.GeneratedTrees.Select(tree => tree.ToString()).ToArray();
-        Assert.Contains(generatedTexts, text => text.Contains("class BeaconTargetAdapter", StringComparison.Ordinal));
-        Assert.Contains(generatedTexts, text => text.Contains("interface IBeaconTargetAdapterFactory", StringComparison.Ordinal));
-        Assert.Contains(generatedTexts, text => text.Contains("class BeaconTargetAdapterFactory", StringComparison.Ordinal));
-        Assert.Contains(generatedTexts, text => text.Contains("\"Commands.TuneBeacon\"", StringComparison.Ordinal));
-        Assert.Contains(generatedTexts, text => text.Contains("Resolve<global::SpaceBattle.Core.ICommand>(\"Ioc.Register\"", StringComparison.Ordinal));
+        var files = Assert.Single(driverResult.Results).GeneratedSources
+            .ToDictionary(file => file.HintName, file => file.SourceText.ToString(), StringComparer.Ordinal);
+        Assert.Equal(
+            ["BeaconTargetAdapter.g.cs", "BeaconTargetAdapterFactory.g.cs", "GeneratedRegistrations.g.cs", "IBeaconTargetAdapterFactory.g.cs"],
+            files.Keys.Order(StringComparer.Ordinal));
+        Assert.Contains("class BeaconTargetAdapter(", files["BeaconTargetAdapter.g.cs"], StringComparison.Ordinal);
+        Assert.Contains("interface IBeaconTargetAdapterFactory", files["IBeaconTargetAdapterFactory.g.cs"], StringComparison.Ordinal);
+        Assert.Contains("class BeaconTargetAdapterFactory(", files["BeaconTargetAdapterFactory.g.cs"], StringComparison.Ordinal);
+        Assert.Contains("\"Commands.TuneBeacon\"", files["GeneratedRegistrations.g.cs"], StringComparison.Ordinal);
+        Assert.Contains("Resolve<global::SpaceBattle.Core.ICommand>(\"Ioc.Register\"", files["GeneratedRegistrations.g.cs"], StringComparison.Ordinal);
 
         WithLoadedAssembly(outputCompilation, assembly =>
         {
@@ -120,12 +124,13 @@ public class AdapterGeneratorTests
         Assert.Empty(driverResult.Diagnostics);
         Assert.DoesNotContain(outputCompilation.GetDiagnostics(), diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
 
-        var probeAdapterSource = driverResult.GeneratedTrees
-            .Single(tree => tree.FilePath.EndsWith("ProbeTargetAdapter.g.cs", StringComparison.Ordinal))
-            .ToString();
-        Assert.DoesNotContain("interface IProbeTargetAdapterFactory", probeAdapterSource, StringComparison.Ordinal);
-        Assert.Contains(driverResult.GeneratedTrees,
-            tree => tree.FilePath.EndsWith("PlainTargetAdapter.g.cs", StringComparison.Ordinal));
+        var files = Assert.Single(driverResult.Results).GeneratedSources
+            .ToDictionary(file => file.HintName, file => file.SourceText.ToString(), StringComparer.Ordinal);
+        Assert.Equal(
+            ["GeneratedRegistrations.g.cs", "IPlainTargetAdapterFactory.g.cs", "PlainTargetAdapter.g.cs",
+                "PlainTargetAdapterFactory.g.cs", "ProbeTargetAdapter.g.cs", "ProbeTargetAdapterFactory.g.cs"],
+            files.Keys.Order(StringComparer.Ordinal));
+        Assert.DoesNotContain(files.Values, text => text.Contains("interface IProbeTargetAdapterFactory", StringComparison.Ordinal));
 
         WithLoadedAssembly(outputCompilation, assembly =>
         {
@@ -233,6 +238,34 @@ public class AdapterGeneratorTests
         Assert.Empty(driverResult.Diagnostics);
         Assert.Empty(driverResult.GeneratedTrees);
         Assert.DoesNotContain(outputCompilation.GetDiagnostics(), diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+    }
+
+    [Fact]
+    public void MissingTemplateResourceReportsItsName()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => SourceTemplates.Load("MissingTemplate.txt"));
+
+        Assert.Contains("MissingTemplate.txt", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void MissingTemplateValueReportsItsPlaceholder()
+    {
+        var values = new Dictionary<string, string> { ["Known"] = "value" };
+
+        var error = Assert.Throws<InvalidOperationException>(() => SourceTemplates.Render("{{Known}} {{Missing}}", values));
+
+        Assert.Contains("Missing", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SubstitutesOnlyPlaceholdersInOriginalTemplate()
+    {
+        var values = new Dictionary<string, string> { ["Name"] = "{{Unknown}}", ["Other"] = "text" };
+
+        var result = SourceTemplates.Render("{{Name}} { {{Other}} } {{Name}}", values);
+
+        Assert.Equal("{{Unknown}} { text } {{Unknown}}", result);
     }
 
     private static (GeneratorDriverRunResult Result, Compilation OutputCompilation) RunGenerator(string source)
