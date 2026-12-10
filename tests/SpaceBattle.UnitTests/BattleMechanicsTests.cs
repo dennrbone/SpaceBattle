@@ -364,6 +364,42 @@ public class BattleMechanicsTests
     }
 
     [Fact]
+    public void AdvancesBattleWhenRocketAndMeteoriteVelocitiesRoundToZero()
+    {
+        var battle = new Battle(new BattleConfig
+        {
+            RocketSpeed = 0.25,
+            MeteoriteSpeed = 0.25,
+            MeteoriteSpawnPeriod = 2,
+            MeteoriteSpawns = [new MeteoriteSpawn(new(3, 3), 0d)],
+            InitialShips = [new ShipSpawn(10, 1, new(1, 1), 0d, Fuel: 0, Rockets: 1)]
+        });
+        battle.Submit(BattleOrder.Fire(1, 10));
+        Assert.True(battle.ProcessNextCommand()!.Value.Succeeded);
+
+        battle.AdvanceStep();
+        battle.AdvanceStep();
+        Assert.Equal(3, battle.AdvanceStep().Step);
+
+        var snapshot = battle.GetSnapshot();
+        Assert.Equal(new Vector2D(1, 1), Assert.Single(snapshot.Rockets).Position);
+        Assert.Equal(new Vector2D(3, 3), Assert.Single(snapshot.Meteorites).Position);
+    }
+
+    [Fact]
+    public void BouncesShipsWhenOneIsStationary()
+    {
+        var battle = new Battle(new BattleConfig { ShipCollisionBehavior = ShipCollisionBehavior.Bounce });
+        var stationary = battle.AddShip(10, 1, new(2, 2), new(0, 0), 0);
+        var moving = battle.AddShip(20, 2, new(2, 2), new(-1, 0), 0);
+
+        Assert.Equal(BattleStatus.InProgress, battle.AdvanceStep().Status);
+
+        Assert.Equal(new Vector2D(2, 2), stationary.Position);
+        Assert.Equal(new Vector2D(3, 2), moving.Position);
+    }
+
+    [Fact]
     public void SwitchesShipCollisionBetweenDestroyAndBounceUsingOnlyConfiguration()
     {
         static BattleConfig CreateConfig(ShipCollisionBehavior behavior) => new()

@@ -15,8 +15,11 @@ internal sealed class Move(IMovingObject target) : ICommand
 {
     public void Execute()
     {
-        var position = target.Position;
         var velocity = target.Velocity;
+        if (velocity == default)
+            throw new ShipNotMovingException();
+
+        var position = target.Position;
         Vector2D destination;
         try
         {
@@ -86,3 +89,6 @@ internal sealed class InsufficientFuelException()
 
 internal sealed class OutsideBattlefieldException()
     : OrderRejectedException(OrderResult.OutsideBattlefield, "The destination is outside the battlefield.");
+
+internal sealed class ShipNotMovingException()
+    : OrderRejectedException(OrderResult.ShipNotMoving, "The ship is not moving.");

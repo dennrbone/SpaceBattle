@@ -7,6 +7,24 @@ public class MovementRulesTests
     private const string FuelBeforeMove = """["Commands.CheckFuel", "Commands.BurnFuel", "Commands.Move"]""";
     private const string MoveBeforeFuel = """["Commands.Move", "Commands.CheckFuel", "Commands.BurnFuel"]""";
 
+    [Theory]
+    [InlineData(null, null, 3, OrderResult.ShipNotMoving)]
+    [InlineData(2, FuelBeforeMove, 3, OrderResult.ShipNotMoving)]
+    [InlineData(2, FuelBeforeMove, 1, OrderResult.InsufficientFuel)]
+    [InlineData(2, MoveBeforeFuel, 1, OrderResult.ShipNotMoving)]
+    public void StoppedShipPreservesPositionAndFuelAndReturnsTheFirstRejection(
+        int? fuelCost, string? json, int fuel, OrderResult expected)
+    {
+        var battle = new Battle(5, 5, fuelCost, json);
+        var start = new Vector2D(1, 1);
+        var ship = battle.AddShip(10, 1, start, new(0, 0), fuel);
+        var order = new MovementOrder(1, 10);
+        battle.Submit(order);
+
+        Assert.Equal((order, expected), battle.ProcessNextOrder());
+        Assert.Equal((start, fuel), (ship.Position, ship.Fuel));
+    }
+
     [Fact]
     public void BattlesInTheSameProcessExecuteTheirJsonOrder()
     {
@@ -125,6 +143,12 @@ public class MovementRulesTests
         first.Execute();
         Assert.Equal((new Vector2D(2, 1), 3), (ship.Position, ship.Fuel));
 
+        ship.Item.SetValue("Speed", 0d);
+        var stopped = scope.Resolve<ICommand>("Movement", ship.Item);
+        Assert.Same(first, stopped);
+        Assert.Equal(OrderResult.ShipNotMoving, Assert.Throws<ShipNotMovingException>(stopped.Execute).Reason);
+        Assert.Equal((new Vector2D(2, 1), 3), (ship.Position, ship.Fuel));
+
         ship.Item.SetValue("Direction", Math.PI / 2);
         ship.Item.SetValue("Speed", 2d);
         var second = scope.Resolve<ICommand>("Movement", ship.Item);
@@ -212,6 +236,8 @@ public class MovementRulesTests
     [InlineData("[null]", "unknown operation 'null'")]
     [InlineData("""["Commands.Move", "Commands.Unknown"]""", "unknown operation 'Commands.Unknown'")]
     [InlineData("""["Ioc.Register", "Commands.Move"]""", "unknown operation 'Ioc.Register'")]
+    [InlineData("""["Commands.Move", "Commands.RotateClockwise"]""", "does not allow operation 'Commands.RotateClockwise'")]
+    [InlineData("""["Commands.FireRocket", "Commands.Move"]""", "does not allow operation 'Commands.FireRocket'")]
     [InlineData("""["Commands.Move", "Commands.Move"]""", "exactly one")]
     [InlineData("""["Commands.Move", "Commands.CheckFuel"]""", "requires a fuel cost")]
     [InlineData("""["Commands.Move", "Commands.BurnFuel"]""", "requires a fuel cost")]
@@ -219,6 +245,7 @@ public class MovementRulesTests
     {
         var error = Assert.Throws<FormatException>(() => new Battle(5, 5, movementJson: json));
 
+        Assert.StartsWith("Movement ", error.Message);
         Assert.Contains(reason, error.Message);
     }
 
