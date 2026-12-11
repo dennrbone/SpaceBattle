@@ -1,9 +1,15 @@
+using SpaceBattle.Core;
+
+[assembly: Dependency(typeof(IMovingObject), nameof(IMovingObject.Velocity), typeof(VelocityStrategy))]
+
 namespace SpaceBattle.Core;
 
+[GenerateAdapter]
 public interface IMovingObject
 {
     Vector2D Position { get; set; }
 
+    [Computed]
     Vector2D Velocity { get; }
 }
 
@@ -12,6 +18,7 @@ public interface IMovingObjectAdapterFactory
     IMovingObject Create(IGameItem item);
 }
 
+[GenerateCommand]
 internal sealed class Move(IMovingObject target, Battlefield field) : ICommand
 {
     public void Execute()

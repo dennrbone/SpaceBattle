@@ -1,0 +1,4 @@
+internal sealed class {{AdapterName}}Factory(global::SpaceBattle.Core.BattleScope scope) : {{FactoryInterface}}
+{
+    public {{ContractType}} Create(global::SpaceBattle.Core.IGameItem item) => new {{AdapterName}}(scope, item);
+}
