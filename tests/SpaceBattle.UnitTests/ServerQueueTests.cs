@@ -64,7 +64,7 @@ public sealed class ServerQueueTests
     [Fact]
     public async Task WorkerAlternatesInboxWithFifoCommandQuantaForReadyGames()
     {
-        using var worker = new ServerThread(commandQuantum: 2, inboxCapacity: 8);
+        using var worker = new ServerThread(commandQuantum: 2, inboxCapacity: 8, quantumMilliseconds: 10_000);
         var events = new ConcurrentQueue<string>();
         var first = new Battle(NewGame());
         var second = new Battle(NewGame());

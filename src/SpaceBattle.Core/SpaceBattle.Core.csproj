@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="SpaceBattle.UnitTests" />
+    <InternalsVisibleTo Include="SpaceBattle.Server" />
     <EmbeddedResource Include="Rules/*.json" />
     <ProjectReference Include="../../tools/SpaceBattle.AdapterGenerator/SpaceBattle.AdapterGenerator.csproj"
                       OutputItemType="Analyzer" ReferenceOutputAssembly="false" />

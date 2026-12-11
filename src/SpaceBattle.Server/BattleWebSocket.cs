@@ -172,21 +172,5 @@ public static class BattleWebSocket
         [property: JsonRequired] int GameId,
         [property: JsonRequired] int ReplyToStep,
         [property: JsonRequired] Guid MessageId,
-        [property: JsonRequired] WireOrder[] Orders);
-
-    private readonly record struct WireOrder(
-        [property: JsonRequired] BattleOrderKind Kind,
-        [property: JsonRequired] int ShipId,
-        int TankerShipId,
-        int TransferAmount)
-    {
-        internal BattleOrder ToBattleOrder(int playerId) => Kind switch
-        {
-            BattleOrderKind.Move => BattleOrder.Move(playerId, ShipId),
-            BattleOrderKind.RotateClockwise => BattleOrder.RotateClockwise(playerId, ShipId),
-            BattleOrderKind.RotateCounterClockwise => BattleOrder.RotateCounterClockwise(playerId, ShipId),
-            BattleOrderKind.Fire => BattleOrder.Fire(playerId, ShipId),
-            _ => BattleOrder.Refuel(playerId, ShipId, TankerShipId, TransferAmount)
-        };
-    }
+        [property: JsonRequired] OrderCommand[] Orders);
 }

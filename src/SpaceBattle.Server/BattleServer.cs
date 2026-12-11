@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Threading.Channels;
 using SpaceBattle.Core;
 
@@ -7,17 +6,24 @@ namespace SpaceBattle.Server;
 public sealed class BattleServer : IDisposable
 {
     private readonly ServerThread[] workers;
-    private readonly ConcurrentDictionary<int, Route> games = new();
+    private readonly Dispatcher dispatcher;
+    private readonly int gameQueueCapacity;
 
-    public BattleServer(int workerCount = 2, int commandQuantum = 8, int inboxCapacity = 1024)
+    public BattleServer(int workerCount = 2, int commandQuantum = 8, int inboxCapacity = 1024,
+        int gameQueueCapacity = 128, int quantumMilliseconds = 10)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(workerCount);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(commandQuantum);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(inboxCapacity);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(gameQueueCapacity);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(quantumMilliseconds);
 
+        this.gameQueueCapacity = gameQueueCapacity;
         workers = new ServerThread[workerCount];
         for (var index = 0; index < workers.Length; index++)
-            workers[index] = new ServerThread(commandQuantum, inboxCapacity);
+            workers[index] = new ServerThread(commandQuantum, inboxCapacity, quantumMilliseconds);
+
+        dispatcher = new Dispatcher(workers);
     }
 
     public void AddGame(int gameId, BattleConfig config, int firstPlayerId, int secondPlayerId)
@@ -26,42 +32,30 @@ public sealed class BattleServer : IDisposable
         if (firstPlayerId == secondPlayerId)
             throw new ArgumentException("A battle requires two distinct players.", nameof(secondPlayerId));
 
-        var game = new GameReceiver(gameId, new Battle(config), firstPlayerId, secondPlayerId);
-        if (!games.TryAdd(gameId, new Route(game, workers[(gameId - 1) % workers.Length])))
-            throw new ArgumentException("This game is already registered.", nameof(gameId));
+        dispatcher.Register(gameId, new GameReceiver(gameId, new Battle(config), firstPlayerId, secondPlayerId, gameQueueCapacity));
     }
 
-    internal string? CheckAccess(int gameId, int playerId)
+    public Task MigrateGameAsync(int gameId, int workerIndex)
     {
-        if (!games.TryGetValue(gameId, out var route))
-            return "unknownGame";
-
-        return route.Game.Includes(playerId) ? null : "notParticipant";
+        ArgumentOutOfRangeException.ThrowIfNegative(workerIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(workerIndex, workers.Length);
+        return dispatcher.MoveAsync(gameId, workers[workerIndex]);
     }
 
-    internal Task<bool> Connect(int gameId, int playerId, ChannelWriter<IServerMessage> output)
+    internal string? CheckAccess(int gameId, int playerId) => dispatcher.CheckAccess(gameId, playerId);
+
+    internal Task<bool> Connect(int gameId, int playerId, ChannelWriter<IServerMessage> output) =>
+        dispatcher.Connect(gameId, playerId, output);
+
+    internal Task<OrdersReceipt> Receive(AgentOrders message) => dispatcher.Receive(message);
+
+    internal void Restore(GameCheckpoint[] saved)
     {
-        var route = games[gameId];
-        return route.Worker.Invoke(() => route.Game.Connect(playerId, output), unavailable: false);
+        foreach (var checkpoint in saved)
+            dispatcher.Register(checkpoint.GameId, GameReceiver.RestoreCheckpoint(checkpoint, gameQueueCapacity));
     }
 
-    internal Task<OrdersReceipt> Receive(AgentOrders message)
-    {
-        if (CheckAccess(message.GameId, message.PlayerId) is { } reason)
-            return Task.FromResult(OrdersReceipt.Rejected(message, reason));
+    internal Task StopAndSaveAsync(SnapshotStore store) => dispatcher.StopAsync(store);
 
-        var route = games[message.GameId];
-        return route.Worker.Invoke(() => route.Game.Receive(message, route.Worker), OrdersReceipt.RetryLater(message));
-    }
-
-    public void Dispose()
-    {
-        foreach (var worker in workers)
-            worker.Dispose();
-
-        foreach (var route in games.Values)
-            route.Game.DisconnectAll();
-    }
-
-    private sealed record Route(GameReceiver Game, ServerThread Worker);
+    public void Dispose() => dispatcher.StopAsync(null).GetAwaiter().GetResult();
 }

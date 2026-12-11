@@ -174,13 +174,13 @@ public sealed class BattleWebSocketTests(ITestOutputHelper output)
 
         await using var host = await StartHost(server);
         using var token = new CancellationTokenSource(ServerQueueTests.Timeout);
-        var agents = new List<(int GameId, ClientWebSocket Socket)>();
+        var agents = new List<(int GameId, int ShipId, ClientWebSocket Socket)>();
         try
         {
             for (var gameId = 1; gameId <= gameCount; gameId++)
             {
-                agents.Add((gameId, await Connect(host, "first", token.Token, gameId)));
-                agents.Add((gameId, await Connect(host, "second", token.Token, gameId)));
+                agents.Add((gameId, 10, await Connect(host, "first", token.Token, gameId)));
+                agents.Add((gameId, 20, await Connect(host, "second", token.Token, gameId)));
             }
 
             await Task.WhenAll(agents.Select(agent => Read(agent.Socket, token.Token)));
@@ -202,17 +202,18 @@ public sealed class BattleWebSocketTests(ITestOutputHelper output)
         }
 
         Task<double[][]> RunAll(int start, int count) =>
-            Task.WhenAll(agents.Select(agent => RunAgent(agent.GameId, agent.Socket, start, count)));
+            Task.WhenAll(agents.Select(agent => RunAgent(agent.GameId, agent.ShipId, agent.Socket, start, count)));
 
-        async Task<double[]> RunAgent(int gameId, ClientWebSocket socket, int start, int count)
+        async Task<double[]> RunAgent(int gameId, int shipId, ClientWebSocket socket, int start, int count)
         {
             var latency = new double[count];
+            var orders = $$"""[{"kind":"RotateClockwise","shipId":{{shipId}}}]""";
             for (var index = 0; index < count; index++)
             {
                 var step = start + index;
                 var messageId = Guid.NewGuid();
                 var sent = Stopwatch.GetTimestamp();
-                await Send(socket, Packet(gameId, step, messageId), token.Token);
+                await Send(socket, Packet(gameId, step, messageId, orders), token.Token);
                 var a = await Read(socket, token.Token);
                 var b = await Read(socket, token.Token);
                 latency[index] = Stopwatch.GetElapsedTime(sent).TotalMilliseconds;
