@@ -145,14 +145,3 @@ jobs:
             } else {
               await github.rest.issues.createComment({ ...issue, body });
             }
-
-            // Remove the one-off report after the bot has published its replacement.
-            const legacyIds = { 8: 7628401462, 9: 7628402683, 10: 7628402083 };
-            const legacy = comments.find(comment =>
-              comment.id === legacyIds[request.number] &&
-              comment.user?.login === context.repo.owner &&
-              comment.body?.startsWith('### Code Coverage Report\n')
-            );
-            if (legacy) {
-              await github.rest.issues.deleteComment({ ...context.repo, comment_id: legacy.id });
-            }
