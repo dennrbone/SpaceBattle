@@ -20,6 +20,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../../src/SpaceBattle.Core/SpaceBattle.Core.csproj" />
+    <ProjectReference Include="../../src/SpaceBattle.Server/SpaceBattle.Server.csproj" />
     <ProjectReference Include="../../tools/SpaceBattle.AdapterGenerator/SpaceBattle.AdapterGenerator.csproj" />
   </ItemGroup>
 

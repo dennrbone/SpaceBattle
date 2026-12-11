@@ -1,6 +1,6 @@
 namespace SpaceBattle.Core;
 
-public sealed class Battle
+public sealed partial class Battle
 {
     private readonly BattleConfig config;
     private readonly Battlefield field;

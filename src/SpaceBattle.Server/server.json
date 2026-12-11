@@ -1,0 +1,40 @@
+{
+  "SpaceBattle": {
+    "Url": "http://127.0.0.1:8080",
+    "SnapshotPath": "state/spacebattle.json",
+    "WorkerCount": 2,
+    "InboxCapacity": 1024,
+    "GameQueueCapacity": 128,
+    "CommandQuantum": 8,
+    "QuantumMilliseconds": 10,
+    "Games": [
+      {
+        "GameId": 1,
+        "FirstPlayerId": 1,
+        "SecondPlayerId": 2,
+        "Config": {
+          "Width": 20,
+          "Height": 20,
+          "InitialShips": [
+            {
+              "ShipId": 10,
+              "PlayerId": 1,
+              "Position": { "X": 2, "Y": 2 },
+              "Direction": 0,
+              "Fuel": 10,
+              "Rockets": 2
+            },
+            {
+              "ShipId": 20,
+              "PlayerId": 2,
+              "Position": { "X": 15, "Y": 12 },
+              "Direction": 3.141592653589793,
+              "Fuel": 10,
+              "Rockets": 2
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
