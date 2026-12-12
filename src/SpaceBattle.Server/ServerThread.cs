@@ -5,12 +5,17 @@ using SpaceBattle.Core;
 
 namespace SpaceBattle.Server;
 
+internal interface IScheduledGame
+{
+    bool ExecuteQuantum(int commandLimit, TimeSpan timeBudget);
+}
+
 internal sealed class ServerThread : IDisposable
 {
     private readonly int commandQuantum;
     private readonly TimeSpan timeBudget;
     private readonly Channel<Action> inbox;
-    private readonly Queue<GameReceiver> ready = new();
+    private readonly Queue<IScheduledGame> ready = new();
     private readonly Thread thread;
 
     internal ServerThread(int commandQuantum, int inboxCapacity, int quantumMilliseconds = 10)
@@ -54,7 +59,7 @@ internal sealed class ServerThread : IDisposable
     }
 
     // Only the owning worker modifies the ready queue.
-    internal void Schedule(GameReceiver game) => ready.Enqueue(game);
+    internal void Schedule(IScheduledGame game) => ready.Enqueue(game);
 
     private void Run()
     {

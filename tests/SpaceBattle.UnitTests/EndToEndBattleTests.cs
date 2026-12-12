@@ -1,4 +1,5 @@
 using SpaceBattle.Core;
+using SpaceBattle.Server;
 
 namespace SpaceBattle.UnitTests;
 
@@ -36,8 +37,10 @@ public class EndToEndBattleTests
         }
         """;
 
-    [Fact]
-    public void FullLifecycleScriptedBattleReachesPredeterminedOutcome()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FullLifecycleScriptedBattleReachesPredeterminedOutcome(bool useWorker)
     {
         var server = new SpaceBattleServer();
         server.RegisterRuleSet(new RuleSet(
@@ -87,7 +90,10 @@ public class EndToEndBattleTests
         Assert.Equal(new Vector2D(1, 2), subscription.InitialSnapshot.Ships.Single(s => s.ShipId == 10).Position);
         Assert.Equal(new Vector2D(5, 2), subscription.InitialSnapshot.Ships.Single(s => s.ShipId == 20).Position);
 
-        var result = server.RunBattleToCompletion(assigned.BattleId);
+        using var battleServer = new BattleServer(commandQuantum: 1);
+        var result = useWorker
+            ? await battleServer.RunMatchedBattleAsync(server, assigned.BattleId).WaitAsync(ServerQueueTests.Timeout)
+            : server.RunBattleToCompletion(assigned.BattleId);
 
         Assert.Equal(assigned.BattleId, result.BattleId);
         Assert.Equal("standard-duel", result.RuleSetId);

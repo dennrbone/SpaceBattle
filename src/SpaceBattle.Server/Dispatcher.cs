@@ -14,12 +14,30 @@ internal sealed class Dispatcher(ServerThread[] workers)
         lock (gate)
         {
             ThrowIfStopping();
-            var worker = workers.OrderBy(item => item.PendingMessages)
-                .ThenBy(item => games.Values.Count(route => route.Worker == item)).First();
+            var worker = SelectWorker();
             if (!games.TryAdd(gameId, new Route(game, worker)))
                 throw new ArgumentException("This game is already registered.", nameof(gameId));
         }
     }
+
+    internal Task<bool> ScheduleMatch(IScheduledGame match)
+    {
+        lock (gate)
+        {
+            ThrowIfStopping();
+            var worker = SelectWorker();
+            return worker.Invoke(() =>
+            {
+                worker.Schedule(match);
+                return true;
+            }, unavailable: false);
+        }
+    }
+
+    private ServerThread SelectWorker() => workers
+        .OrderBy(item => item.PendingMessages)
+        .ThenBy(item => games.Values.Count(route => route.Worker == item))
+        .First();
 
     internal string? CheckAccess(int gameId, int playerId)
     {

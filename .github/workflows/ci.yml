@@ -2,10 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
-    branches: [main, review/tz2-server-queue-report-base]
-    types: [opened, synchronize, reopened, edited]
+    branches: [main, develop]
+    types: [opened, synchronize, reopened]
 
 permissions:
   contents: read
@@ -14,10 +14,6 @@ jobs:
   tests-and-coverage:
     name: Tests and coverage
     runs-on: ubuntu-latest
-    outputs:
-      tests: ${{ steps.metrics.outputs.tests }}
-      lines: ${{ steps.metrics.outputs.lines }}
-      branches: ${{ steps.metrics.outputs.branches }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -40,108 +36,4 @@ jobs:
             --collect 'XPlat Code Coverage;Format=cobertura;IncludeTestAssembly=false;ExcludeByFile=**/tests/**'
 
       - name: Check application coverage
-        run: |
-          set -o pipefail
-          python3 .github/scripts/check_coverage.py "$RUNNER_TEMP/spacebattle-test-results" \
-            | tee "$RUNNER_TEMP/spacebattle-coverage-report.txt"
-
-      - name: Read coverage metrics
-        id: metrics
-        if: ${{ always() && github.event_name == 'pull_request' }}
-        run: |
-          report="$RUNNER_TEMP/spacebattle-coverage-report.txt"
-          if [[ -f "$report" ]]; then
-            sed -nE \
-              -e 's/^Executed tests: ([0-9]+)$/tests=\1/p' \
-              -e 's/^Application lines covered: ([0-9]+\/[0-9]+)$/lines=\1/p' \
-              -e 's/^Application branches covered: ([0-9]+\/[0-9]+)$/branches=\1/p' \
-              "$report" >> "$GITHUB_OUTPUT"
-          fi
-
-  coverage-comment:
-    name: Publish coverage comment
-    needs: tests-and-coverage
-    if: >-
-      ${{ always() && github.event_name == 'pull_request'
-          && github.event.pull_request.head.repo.full_name == github.repository
-          && contains(fromJSON('[8,9,10]'), github.event.pull_request.number) }}
-    runs-on: ubuntu-latest
-    permissions:
-      pull-requests: write
-    concurrency:
-      group: spacebattle-coverage-comment-${{ github.event.pull_request.number }}
-      cancel-in-progress: false
-    steps:
-      - name: Publish or update report
-        uses: actions/github-script@v9
-        env:
-          CHECK_RESULT: ${{ needs.tests-and-coverage.result }}
-          TEST_COUNT: ${{ needs.tests-and-coverage.outputs.tests }}
-          LINE_COUNTS: ${{ needs.tests-and-coverage.outputs.lines }}
-          BRANCH_COUNTS: ${{ needs.tests-and-coverage.outputs.branches }}
-        with:
-          script: |
-            const request = context.payload.pull_request;
-            const issue = { ...context.repo, issue_number: request.number };
-            const { data: current } = await github.rest.pulls.get({
-              ...context.repo, pull_number: request.number,
-            });
-
-            if (current.state !== 'open' || current.head.sha !== request.head.sha ||
-                current.base.sha !== request.base.sha) {
-              core.info('A newer revision is available. Skipping this coverage report.');
-              return;
-            }
-
-            function readCoverage(value) {
-              const match = /^(\d+)\/(\d+)$/.exec(value ?? '');
-              if (!match) return { text: '—', complete: false };
-
-              const covered = Number(match[1]);
-              const total = Number(match[2]);
-              if (total === 0 || covered > total) {
-                return { text: '—', complete: false };
-              }
-
-              const percentage = Math.floor(10000 * covered / total) / 100;
-              return { text: percentage + '% (' + value + ')', complete: covered === total };
-            }
-
-            const lines = readCoverage(process.env.LINE_COUNTS);
-            const branches = readCoverage(process.env.BRANCH_COUNTS);
-            const tests = /^\d+$/.test(process.env.TEST_COUNT ?? '') ? process.env.TEST_COUNT : '—';
-            const passed = process.env.CHECK_RESULT === 'success' &&
-              lines.complete && branches.complete && Number(tests) > 0;
-            const status = passed ? '✅ PASSED' : '❌ FAILED';
-            const runUrl = [process.env.GITHUB_SERVER_URL, process.env.GITHUB_REPOSITORY,
-              'actions', 'runs', process.env.GITHUB_RUN_ID].join('/');
-            const marker = '<!-- spacebattle-coverage-report -->';
-            const body = [
-              marker,
-              '### Code Coverage Report',
-              '',
-              '| Метрика | Результат | Порог |',
-              '| --- | ---: | ---: |',
-              '| Исполняемые строки | **' + lines.text + '** | 100% |',
-              '| Измеряемые ветки | **' + branches.text + '** | 100% |',
-              '',
-              '**Статус — ' + status + '**  ',
-              'Выполнено тестов — **' + tests + '**.',
-              '',
-              '[Прогон GitHub Actions](' + runUrl + ') · ' + request.head.sha.slice(0, 7),
-            ].join('\n');
-
-            const comments = await github.paginate(github.rest.issues.listComments, {
-              ...issue, per_page: 100,
-            });
-            const previous = comments.find(comment =>
-              comment.user?.login === 'github-actions[bot]' && comment.body?.startsWith(marker)
-            );
-
-            if (previous) {
-              await github.rest.issues.updateComment({
-                ...context.repo, comment_id: previous.id, body,
-              });
-            } else {
-              await github.rest.issues.createComment({ ...issue, body });
-            }
+        run: python3 .github/scripts/check_coverage.py "$RUNNER_TEMP/spacebattle-test-results"

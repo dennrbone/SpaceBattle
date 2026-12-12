@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Threading.Channels;
 using SpaceBattle.Core;
 
@@ -8,6 +9,7 @@ public sealed class BattleServer : IDisposable
     private readonly ServerThread[] workers;
     private readonly Dispatcher dispatcher;
     private readonly int gameQueueCapacity;
+    private readonly ConcurrentDictionary<(SpaceBattleServer Lobby, int BattleId), byte> activeMatches = new();
 
     public BattleServer(int workerCount = 2, int commandQuantum = 8, int inboxCapacity = 1024,
         int gameQueueCapacity = 128, int quantumMilliseconds = 10)
@@ -33,6 +35,29 @@ public sealed class BattleServer : IDisposable
             throw new ArgumentException("A battle requires two distinct players.", nameof(secondPlayerId));
 
         dispatcher.Register(gameId, new GameReceiver(gameId, new Battle(config), firstPlayerId, secondPlayerId, gameQueueCapacity));
+    }
+
+    public async Task<BattleResultRecord> RunMatchedBattleAsync(SpaceBattleServer lobby, int battleId, int maxTurns = 100)
+    {
+        ArgumentNullException.ThrowIfNull(lobby);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTurns);
+
+        var key = (lobby, battleId);
+        if (!activeMatches.TryAdd(key, 0))
+            throw new InvalidOperationException("This match is already scheduled.");
+
+        try
+        {
+            var match = new ScheduledMatch(lobby, battleId, maxTurns);
+            if (!await dispatcher.ScheduleMatch(match))
+                throw new InvalidOperationException("The selected worker's inbox is full. Retry scheduling the match.");
+
+            return await match.Completion;
+        }
+        finally
+        {
+            activeMatches.TryRemove(key, out _);
+        }
     }
 
     public Task MigrateGameAsync(int gameId, int workerIndex)

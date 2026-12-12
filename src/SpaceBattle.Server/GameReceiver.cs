@@ -3,7 +3,7 @@ using SpaceBattle.Core;
 
 namespace SpaceBattle.Server;
 
-internal sealed class GameReceiver
+internal sealed class GameReceiver : IScheduledGame
 {
     private readonly int gameId;
     private readonly int[] players;
@@ -103,7 +103,7 @@ internal sealed class GameReceiver
         return (idle ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
     }
 
-    internal bool ExecuteQuantum(int limit, TimeSpan timeBudget)
+    public bool ExecuteQuantum(int limit, TimeSpan timeBudget)
     {
         try
         {
