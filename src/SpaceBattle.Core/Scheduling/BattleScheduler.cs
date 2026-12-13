@@ -5,25 +5,36 @@ namespace SpaceBattle.Core;
 public sealed class BattleScheduler : IDisposable
 {
     private readonly object lifecycle = new();
+    private readonly SemaphoreSlim retirement = new(1, 1);
     private readonly ConcurrentDictionary<int, GameProxy> games = new();
+    private readonly ConcurrentDictionary<int, BattleReceipts> closed = new();
     private readonly BattleDispatchThread router;
-    private readonly BattleDispatchThread[] workers;
-    private readonly IBattleSnapshotSink snapshots;
+    private readonly SortedDictionary<int, Worker> workers = new();
+    private readonly BattleScheduleServices services;
     private readonly int pendingPacketCapacity;
+    private int nextWorkerId;
     private bool disposed;
 
     public BattleScheduler(int workerCount, IBattleSnapshotSink snapshots, int pendingPacketCapacity = 2)
+        : this(workerCount, snapshots, TimeSpan.FromMinutes(1), TimeProvider.System, pendingPacketCapacity)
+    {
+    }
+
+    public BattleScheduler(int workerCount, IBattleSnapshotSink snapshots, TimeSpan replyTimeout,
+        TimeProvider timeProvider, int pendingPacketCapacity = 2)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(workerCount);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pendingPacketCapacity);
         ArgumentNullException.ThrowIfNull(snapshots);
-        this.snapshots = snapshots;
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(replyTimeout, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(replyTimeout, TimeSpan.FromMilliseconds(uint.MaxValue - 1));
         this.pendingPacketCapacity = pendingPacketCapacity;
-        Receiver = new Receiver(games);
+        Receiver = new Receiver(games, closed);
         router = new BattleDispatchThread("Battle router", game => game.Route());
-        workers = new BattleDispatchThread[workerCount];
-        for (var index = 0; index < workers.Length; index++)
-            workers[index] = new BattleDispatchThread($"Battle worker {index}", game => game.RunQuantum());
+        services = new BattleScheduleServices(router, snapshots, timeProvider, replyTimeout, MoveBattleAsync, RememberClosed);
+        for (var index = 0; index < workerCount; index++)
+            CreateWorker();
     }
 
     public Receiver Receiver { get; }
@@ -33,38 +44,160 @@ public sealed class BattleScheduler : IDisposable
     {
         ArgumentNullException.ThrowIfNull(battle);
         ArgumentOutOfRangeException.ThrowIfEqual(player1Id, player2Id);
-        var owner = workerIndex ?? (int)((uint)battleId % (uint)workers.Length);
-        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)owner, (uint)workers.Length, nameof(workerIndex));
         lock (lifecycle)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            if (games.ContainsKey(battleId))
+            if (games.ContainsKey(battleId) || closed.ContainsKey(battleId))
                 throw new InvalidOperationException("The battle ID is already registered.");
 
+            Worker owner;
+            if (workerIndex is int id)
+            {
+                if (!workers.TryGetValue(id, out owner!) || owner.Draining)
+                    throw new ArgumentOutOfRangeException(nameof(workerIndex), "The worker is not available.");
+            }
+            else
+            {
+                owner = SelectWorker(battleId, workers.Values.Where(worker => !worker.Draining).ToArray());
+            }
+
             battle.ClaimForScheduling();
-            var proxy = new GameProxy(battleId, player1Id, player2Id, battle, owner, workers,
-                router, snapshots, pendingPacketCapacity);
+            var proxy = new GameProxy(battleId, player1Id, player2Id, battle, owner.Dispatch, services, pendingPacketCapacity);
             games.TryAdd(battleId, proxy);
             proxy.Start();
             return proxy;
         }
     }
 
+    public int AddWorker()
+    {
+        lock (lifecycle)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return CreateWorker();
+        }
+    }
+
+    private int CreateWorker()
+    {
+        var id = nextWorkerId;
+        nextWorkerId = checked(id + 1);
+        workers.Add(id, new Worker(new BattleDispatchThread($"Battle worker {id}", game => game.RunQuantum())));
+        return id;
+    }
+
+    /// <summary>Retires an available worker. Returns false if it cannot be selected for retirement.</summary>
+    public async Task<bool> RemoveWorkerAsync(int workerId)
+    {
+        await retirement.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            Worker worker;
+            Worker[] targets;
+            KeyValuePair<int, GameProxy>[] assigned;
+            lock (lifecycle)
+            {
+                if (disposed || !workers.TryGetValue(workerId, out worker!) || workers.Count == 1)
+                    return false;
+
+                worker.Draining = true;
+                targets = workers.Values.Where(candidate => !candidate.Draining).ToArray();
+                assigned = games.ToArray();
+            }
+
+            var transfers = assigned.Select(game =>
+                game.Value.VacateAsync(worker.Dispatch, SelectWorker(game.Key, targets).Dispatch));
+            await Task.WhenAll(transfers).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            worker.Dispatch.Dispose();
+            lock (lifecycle)
+                workers.Remove(workerId);
+            return true;
+        }
+        finally
+        {
+            retirement.Release();
+        }
+    }
+
+    public BattleWorkerState? GetWorkerState(int workerId)
+    {
+        lock (lifecycle)
+        {
+            if (workers.TryGetValue(workerId, out var worker))
+                return StateOf(worker);
+            return (uint)workerId < (uint)nextWorkerId ? BattleWorkerState.Stopped : null;
+        }
+    }
+
+    public IReadOnlyList<BattleWorkerLoad> GetWorkerLoads()
+    {
+        lock (lifecycle)
+        {
+            var byOwner = games.Values.Select(game => game.ReadLoad()).ToLookup(game => game.Owner);
+            return workers.Select(entry =>
+            {
+                var worker = entry.Value;
+                var assigned = byOwner[worker.Dispatch];
+                return new BattleWorkerLoad(entry.Key, StateOf(worker), assigned.Count(),
+                    assigned.Count(game => game.Ready), assigned.Count(game => game.Waiting), worker.Dispatch.QueueLength);
+            }).ToArray();
+        }
+    }
+
+    private BattleWorkerState StateOf(Worker worker) =>
+        disposed || worker.Draining ? BattleWorkerState.Draining : BattleWorkerState.Available;
+
+    private static Worker SelectWorker(int battleId, Worker[] available) =>
+        available[(int)((uint)battleId % (uint)available.Length)];
+
+    private Task<bool> MoveBattleAsync(GameProxy game, int workerIndex)
+    {
+        lock (lifecycle)
+        {
+            ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)workerIndex, (uint)nextWorkerId, nameof(workerIndex));
+            if (disposed || !workers.TryGetValue(workerIndex, out var target) || target.Draining)
+                return Task.FromResult(false);
+            return game.MoveToAsync(target.Dispatch);
+        }
+    }
+
+    private void RememberClosed(int battleId, BattleReceipts receipts)
+    {
+        closed.TryAdd(battleId, receipts);
+        games.TryRemove(battleId, out _);
+    }
+
     public void Dispose()
     {
-        Task[] pending;
+        GameProxy[] active;
         lock (lifecycle)
         {
             if (disposed)
                 return;
 
             disposed = true;
-            pending = games.Values.Select(game => (Task)game.StopAsync()).ToArray();
+            active = games.Values.ToArray();
         }
 
+        var pending = active.Select(game => (Task)game.StopAsync());
         Task.WhenAll(pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
-        router.Dispose();
-        foreach (var worker in workers)
-            worker.Dispose();
+        retirement.Wait();
+        try
+        {
+            router.Dispose();
+            foreach (var worker in workers.Values)
+                worker.Dispatch.Dispose();
+            lock (lifecycle)
+                workers.Clear();
+        }
+        finally
+        {
+            retirement.Release();
+        }
+    }
+
+    private sealed record Worker(BattleDispatchThread Dispatch)
+    {
+        public bool Draining { get; set; }
     }
 }

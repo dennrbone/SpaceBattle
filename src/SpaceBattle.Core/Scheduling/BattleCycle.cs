@@ -1,10 +1,13 @@
+using System.Collections;
+
 namespace SpaceBattle.Core;
 
 internal sealed class BattleCycle(Battle battle)
 {
     private const int WaitingTicks = 10;
-    private readonly HashSet<int> publishedSteps = [];
+    private readonly BitArray publishedSteps = new(0);
     private readonly HashSet<int> repliedPlayers = [];
+    private int firstPublishedStep;
     private int lastPublishedStep = -1;
 
     public Battle Battle { get; } = battle;
@@ -17,9 +20,11 @@ internal sealed class BattleCycle(Battle battle)
     {
         if (OpenStep == step)
             return ReplyReceipt.Accepted;
-        if (publishedSteps.Contains(step))
-            return ReplyReceipt.ClosedGeneration;
-        return step > lastPublishedStep ? ReplyReceipt.NotPublished : ReplyReceipt.UnknownGeneration;
+        if (step > lastPublishedStep)
+            return ReplyReceipt.NotPublished;
+        return step >= firstPublishedStep && publishedSteps[step - firstPublishedStep]
+            ? ReplyReceipt.ClosedGeneration
+            : ReplyReceipt.UnknownGeneration;
     }
 
     public bool HasReplied(int playerId) => repliedPlayers.Contains(playerId);
@@ -28,7 +33,12 @@ internal sealed class BattleCycle(Battle battle)
 
     public void Open(int step)
     {
-        publishedSteps.Add(step);
+        if (lastPublishedStep == -1)
+            firstPublishedStep = step;
+        var index = step - firstPublishedStep;
+        if (index >= publishedSteps.Length)
+            publishedSteps.Length = Math.Max(index + 1, publishedSteps.Length * 2);
+        publishedSteps[index] = true;
         lastPublishedStep = step;
         OpenStep = step;
         RemainingTicks = WaitingTicks;

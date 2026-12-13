@@ -5,7 +5,7 @@ using Xunit.Abstractions;
 
 namespace SpaceBattle.UnitTests;
 
-public sealed class SchedulerLoadTests(ITestOutputHelper output)
+public sealed partial class SchedulerLoadTests(ITestOutputHelper output)
 {
     [Fact]
     public async Task ReceiverThroughputAndOrderLatency()

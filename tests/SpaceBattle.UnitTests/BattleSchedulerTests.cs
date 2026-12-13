@@ -4,7 +4,7 @@ using SpaceBattle.Core;
 
 namespace SpaceBattle.UnitTests;
 
-public sealed class BattleSchedulerTests
+public sealed partial class BattleSchedulerTests
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
 
@@ -307,7 +307,7 @@ public sealed class BattleSchedulerTests
             if (e.Kind == BattleEventKind.ShipPositionChanged)
                 commands.Enqueue((e.PlayerId, e.ShipId, Thread.CurrentThread.Name));
         };
-        var proxy = new GameProxy(1, 1, 2, battle, 0, [source, destination], router, sink, 2);
+        var proxy = new GameProxy(1, 1, 2, battle, source, TestServices(router, sink, source, destination), 2);
         proxy.Start();
         try
         {
@@ -374,7 +374,7 @@ public sealed class BattleSchedulerTests
         });
         var battle = CreateBattle();
         var tick = new TickGate(battle, 2);
-        var proxy = new GameProxy(1, 1, 2, battle, 0, [worker], router, sink, 2);
+        var proxy = new GameProxy(1, 1, 2, battle, worker, TestServices(router, sink, worker), 2);
         proxy.Start();
         try
         {
@@ -626,6 +626,11 @@ public sealed class BattleSchedulerTests
 
     private static ReplyReceipt Send(BattleScheduler scheduler, int battle, int player, int step, params BattleOrder[] orders) =>
         scheduler.Receiver.Receive(battle, player, step, Guid.NewGuid(), orders);
+
+    private static BattleScheduleServices TestServices(BattleDispatchThread router, SnapshotSink sink,
+        params BattleDispatchThread[] workers) =>
+        new(router, sink, TimeProvider.System, TimeSpan.FromMinutes(1),
+            (game, id) => game.MoveToAsync(workers[id]), (_, _) => { });
 
     private sealed class TickGate
     {
