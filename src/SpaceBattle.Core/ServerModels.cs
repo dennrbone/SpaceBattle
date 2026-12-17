@@ -117,15 +117,17 @@ public sealed class BattleSubscription : IDisposable
 {
     private Action? unsubscribe;
 
-    internal BattleSubscription(int battleId, BattleSnapshot initialSnapshot, Action unsubscribe)
+    internal BattleSubscription(int battleId, BattleSnapshot initialSnapshot, CancellationToken battleEnded, Action unsubscribe)
     {
         BattleId = battleId;
         InitialSnapshot = initialSnapshot;
+        BattleEnded = battleEnded;
         this.unsubscribe = unsubscribe;
     }
 
     public int BattleId { get; }
     public BattleSnapshot InitialSnapshot { get; }
+    public CancellationToken BattleEnded { get; }
 
     public void Dispose()
     {

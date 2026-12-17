@@ -1,20 +1,23 @@
+using System.Collections.Concurrent;
+
 namespace SpaceBattle.Core;
 
-public sealed class SpaceBattleServer
+public sealed partial class SpaceBattleServer
 {
+    private readonly Lock turnGate = new();
     private readonly IProgramRuntime runtime;
     private readonly IRatingCalculator ratingCalculator;
     private readonly IRatingGapPolicy ratingGapPolicy;
     private readonly Dictionary<int, PlayerRecord> players = new();
     private readonly Dictionary<string, int> playerIdsByLogin = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<Guid, AuthSession> sessions = new();
+    private readonly ConcurrentDictionary<Guid, AuthSession> sessions = new();
     private readonly Dictionary<int, ProgramVersion> programVersions = new();
     private readonly Dictionary<string, RuleSet> ruleSets = new(StringComparer.Ordinal);
     private readonly Dictionary<int, HashSet<string>> selectedRules = new();
     private readonly Dictionary<int, MatchmakingEntry> activeEntries = new();
     private readonly HashSet<(int MinId, int MaxId)> declinedPairs = [];
     private readonly Dictionary<int, ProposalState> proposals = new();
-    private readonly Dictionary<int, BattleHost> battles = new();
+    private readonly ConcurrentDictionary<int, BattleHost> battles = new();
     private readonly Dictionary<int, BattleResultRecord> results = new();
     private readonly List<BattleResultRecord> history = [];
 
@@ -70,7 +73,7 @@ public sealed class SpaceBattleServer
             throw new UnauthorizedAccessException("Invalid login or password.");
 
         var session = new AuthSession(Guid.NewGuid(), playerId, players[playerId].Login);
-        sessions.Add(session.Token, session);
+        sessions[session.Token] = session;
         return session;
     }
 
@@ -234,6 +237,7 @@ public sealed class SpaceBattleServer
 
     public BattleSnapshot StartBattle(int battleId)
     {
+        using var guard = turnGate.EnterScope();
         var host = battles[battleId];
         if (host.State != AssignedBattleState.Assigned)
             throw new InvalidOperationException("Battle has already been started.");
@@ -256,17 +260,23 @@ public sealed class SpaceBattleServer
 
     public BattleSubscription SubscribeToBattle(int battleId, IBattleObserver observer)
     {
+        using var guard = turnGate.EnterScope();
         ArgumentNullException.ThrowIfNull(observer);
         var host = battles[battleId];
         if (host.Battle is null)
             throw new InvalidOperationException("Battle must be started before observing.");
 
         host.Observers.Add(observer);
-        return new BattleSubscription(battleId, host.Battle.GetSnapshot(), () => host.Observers.Remove(observer));
+        return new BattleSubscription(battleId, host.Battle.GetSnapshot(), host.BattleEnded.Token, () =>
+        {
+            using var guard = turnGate.EnterScope();
+            host.Observers.Remove(observer);
+        });
     }
 
     public BattleStepResult ExecuteBattleTurn(int battleId)
     {
+        using var guard = turnGate.EnterScope();
         var host = battles[battleId];
         if (host.State != AssignedBattleState.Running)
             throw new InvalidOperationException("Battle is not currently running.");
@@ -307,6 +317,7 @@ public sealed class SpaceBattleServer
 
     public BattleResultRecord CompleteBattle(int battleId)
     {
+        using var guard = turnGate.EnterScope();
         if (results.TryGetValue(battleId, out var existing))
             return existing;
 
@@ -377,7 +388,11 @@ public sealed class SpaceBattleServer
         return record;
     }
 
-    public BattleResultRecord GetBattleResult(int battleId) => results[battleId];
+    public BattleResultRecord GetBattleResult(int battleId)
+    {
+        using var guard = turnGate.EnterScope();
+        return results[battleId];
+    }
 
     public IReadOnlyList<BattleResultRecord> GetMatchHistory() => history.ToArray();
 
@@ -490,7 +505,7 @@ public sealed class SpaceBattleServer
             programVersions[player1VersionId],
             player2Id,
             programVersions[player2VersionId]);
-        battles.Add(battleId, host);
+        battles[battleId] = host;
         return host;
     }
 
@@ -618,6 +633,7 @@ public sealed class SpaceBattleServer
         public IPlayerProgramSession? Player1Session { get; private set; }
         public IPlayerProgramSession? Player2Session { get; private set; }
         public List<IBattleObserver> Observers { get; } = [];
+        public CancellationTokenSource BattleEnded { get; } = new();
         public int ExecutedOrders { get; set; }
         public int RejectedOrders { get; set; }
 
@@ -634,6 +650,7 @@ public sealed class SpaceBattleServer
             Player1Session!.Dispose();
             Player2Session!.Dispose();
             State = AssignedBattleState.Completed;
+            BattleEnded.Cancel();
         }
 
         public AssignedBattleInfo ToInfo() => new(
