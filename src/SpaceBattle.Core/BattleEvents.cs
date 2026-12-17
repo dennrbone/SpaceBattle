@@ -26,6 +26,9 @@ public readonly record struct BattleOrder
     public int TankerShipId { get; }
     public int TransferAmount { get; }
 
+    public static BattleOrder FromAgent(int playerId, AgentOrder order) =>
+        new(playerId, order.ShipId, order.Kind, order.TankerShipId, order.TransferAmount);
+
     public static BattleOrder Move(int playerId, int shipId) =>
         new(playerId, shipId, BattleOrderKind.Move);
 
