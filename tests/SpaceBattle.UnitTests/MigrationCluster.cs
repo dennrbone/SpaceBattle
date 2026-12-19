@@ -103,9 +103,10 @@ internal sealed class MigrationCluster : IAsyncDisposable
         internal string Directory { get; }
         internal HttpClient Http { get; }
 
-        internal async Task StartAsync(bool demo = false)
+        internal async Task StartAsync(bool demo = false, string? publicationMarker = null)
         {
-            var serverAssembly = Path.Combine(AppContext.BaseDirectory, "SpaceBattle.Server.dll");
+            var assembly = publicationMarker is null ? "SpaceBattle.Server.dll" : "SpaceBattle.UnitTests.dll";
+            var serverAssembly = Path.Combine(AppContext.BaseDirectory, assembly);
             var dotnet = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ??
                 (Path.GetFileNameWithoutExtension(Environment.ProcessPath) == "dotnet" ? Environment.ProcessPath! : "dotnet");
             var start = new ProcessStartInfo(dotnet)
@@ -113,9 +114,12 @@ internal sealed class MigrationCluster : IAsyncDisposable
                 RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
                 WorkingDirectory = AppContext.BaseDirectory
             };
+            start.ArgumentList.Add(serverAssembly);
+            if (publicationMarker is not null)
+                start.ArgumentList.Add(publicationMarker);
             foreach (var argument in new[]
             {
-                serverAssembly, $"--BattleServer:Port={Origin.Port}", $"--BattleServer:Demo={demo}", $"--BattleServer:DataDirectory={Directory}",
+                $"--BattleServer:Port={Origin.Port}", $"--BattleServer:Demo={demo}", $"--BattleServer:DataDirectory={Directory}",
                 $"--BattleServer:NodeId={Id}", $"--BattleServer:ManagementToken={managementToken}",
                 $"--BattleServer:AlicePassword={Alice}", $"--BattleServer:BobPassword={Bob}",
                 $"--BattleServer:Peers:{1 - Id}:Token={LinkToken}", $"--BattleServer:Peers:{1 - Id}:Address={Peer}",
@@ -182,11 +186,21 @@ internal sealed class MigrationCluster : IAsyncDisposable
             response.EnsureSuccessStatusCode();
         }
 
-        internal async Task<GameState> CheckpointAsync(int id)
+        internal async Task<GameState> CheckpointAsync(int id) => (await CheckpointWithBytesAsync(id)).State;
+
+        internal async Task<(GameState State, long BytesWritten)> CheckpointWithBytesAsync(int id)
         {
             using var response = await ControlAsync(id, "/save");
             response.EnsureSuccessStatusCode();
-            return (await response.Content.ReadFromJsonAsync<GameState>(GameState.Json, token))!;
+            var written = long.Parse(response.Headers.GetValues("X-SpaceBattle-Written-Bytes").Single(),
+                System.Globalization.CultureInfo.InvariantCulture);
+            return ((await response.Content.ReadFromJsonAsync<GameState>(GameState.Json, token))!, written);
+        }
+
+        internal async Task WaitForLogAsync(string message)
+        {
+            while (!output.Any(line => line.Contains(message, StringComparison.Ordinal)))
+                await Task.Delay(10, token);
         }
 
         internal async Task<GameState> WaitForStepAsync(int id, int step)

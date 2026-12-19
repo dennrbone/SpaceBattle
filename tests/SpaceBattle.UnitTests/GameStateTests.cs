@@ -102,7 +102,9 @@ public sealed class GameStateTests
         Assert.Equal(0, destination.Receiver.GetOpenRequest(7, 2)!.Snapshot.Step);
         await restored.FreezeAsync().WaitAsync(timeout.Token);
         var id = Guid.NewGuid();
-        var receipt = await restored.ReceiveAtBoundaryAsync(1, 0, id, [BattleOrder.Move(1, 10)], _ => Task.CompletedTask);
+        Assert.Equal(ReplyReceipt.MessageIdConflict, (await restored.ReceiveAtBoundaryAsync(1, 0,
+            Guid.Empty, [], _ => throw new InvalidOperationException())).Receipt);
+        var receipt = await restored.ReceiveAtBoundaryAsync(1, 0, id, [BattleOrder.Move(1, 10)], _ => Task.FromResult(true));
         Assert.Equal(ReplyReceipt.Accepted, receipt.Receipt);
         var withPacket = RoundTrip(restored.CaptureState());
         Assert.Equal(id, Assert.Single(withPacket.Incoming).MessageId);
@@ -182,6 +184,232 @@ public sealed class GameStateTests
         {
             release.Set();
         }
+    }
+
+    [Fact]
+    public async Task PublicationWaitsForDiskAndRetryWithoutOccupyingTheSharedWorker()
+    {
+        var sink = new SnapshotQueue();
+        using var scheduler = new BattleScheduler(1, sink);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstWrite = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var state = GameState.Create(31, 1, 2, new Battle(10, 10), 2);
+        var proxy = scheduler.RestoreBattle(state, null, Persist);
+        Assert.Throws<InvalidOperationException>(() => scheduler.RestoreBattle(state));
+        proxy.Resume();
+        Task freeze;
+        try
+        {
+            await entered.Task.WaitAsync(timeout.Token);
+            Assert.Null(scheduler.Receiver.GetOpenRequest(31, 1));
+            Assert.Throws<InvalidOperationException>(() => proxy.CaptureState());
+
+            scheduler.StartBattle(32, 1, 2, new Battle(10, 10), workerIndex: 0);
+            Assert.Equal(32, (await sink.Messages.Reader.ReadAsync(timeout.Token)).BattleId);
+            freeze = proxy.FreezeAsync();
+            Assert.False(freeze.IsCompleted);
+        }
+        finally
+        {
+            firstWrite.TrySetResult(false);
+        }
+        await freeze.WaitAsync(timeout.Token);
+        var candidate = proxy.CaptureState();
+        Assert.Equal(0, candidate.OpenRequest!.Snapshot.Step);
+        Assert.Null(scheduler.Receiver.GetOpenRequest(31, 1));
+        var receipt = await proxy.ReceiveAtBoundaryAsync(1, 0, Guid.NewGuid(), [], _ => throw new InvalidOperationException());
+        Assert.Equal(ReplyReceipt.RetryLater, receipt.Receipt);
+
+        proxy.CheckpointSaved(candidate);
+        state = candidate;
+        proxy.Resume();
+        Assert.Equal(31, (await sink.Messages.Reader.ReadAsync(timeout.Token)).BattleId);
+        state.Validate();
+        await proxy.FreezeAsync().WaitAsync(timeout.Token);
+        scheduler.Relinquish(31, proxy);
+        Assert.Equal(ReplyReceipt.RetryLater, proxy.Receive(1, 0, Guid.NewGuid(), [], out _));
+        Assert.Null(proxy.ReadLoad().Owner);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => proxy.FreezeAsync());
+
+        async Task<bool> Persist(BattleProgress progress)
+        {
+            if (entered.TrySetResult())
+                return await firstWrite.Task;
+            state = progress.Apply(state);
+            return true;
+        }
+    }
+
+    [Fact]
+    public async Task FaultNotificationIsCommittedWithItsLastCompletedStep()
+    {
+        const string key = "Collisions.Ship.Failed.v1";
+        var catalog = new Dictionary<string, Func<IReadOnlyList<Ship>, ICommand>>
+        {
+            [key] = _ => new ActionCommand(() => throw new InvalidOperationException("collision failed"))
+        };
+        var battle = new Battle(new BattleConfig
+        {
+            ShipCollisionRuleKey = key,
+            CollisionStrategies = catalog,
+            InitialShips = [new(10, 1, new(3, 3), 0, 0), new(20, 2, new(3, 3), 0, 0)]
+        });
+        var state = GameState.Create(33, 1, 2, battle, 2);
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var scheduler = new BattleScheduler(1, new SnapshotQueue());
+        var proxy = scheduler.RestoreBattle(state, catalog, Persist);
+        var finished = scheduler.Receiver.GetBattleFinished(33, 1)!;
+        proxy.Resume();
+        try
+        {
+            await blocked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(finished.IsCompleted);
+        }
+        finally
+        {
+            disk.TrySetResult();
+        }
+        var notice = await finished.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(BattleEndReason.Faulted, notice.Reason);
+        Assert.Equal(0, notice.Step);
+        Assert.Null(notice.Snapshot);
+        Assert.Equal("collision failed", (await Assert.ThrowsAsync<InvalidOperationException>(() => proxy.Completion)).Message);
+        state.Validate(catalog);
+        Assert.Equal(1, state.Battle.Step);
+        Assert.Equal(0, state.CompletedStep);
+        Assert.Throws<InvalidOperationException>(() => scheduler.RestoreBattle(state, catalog));
+
+        async Task<bool> Persist(BattleProgress progress)
+        {
+            if (progress.EndReason == BattleEndReason.Faulted)
+            {
+                blocked.TrySetResult();
+                await disk.Task;
+            }
+            state = progress.Apply(state);
+            return true;
+        }
+    }
+
+    [Fact]
+    public async Task FreezingAtAnExpiredDeadlineClosesThePublishedRequest()
+    {
+        var clock = new FrozenClock();
+        var sink = new SnapshotQueue();
+        using var scheduler = new BattleScheduler(1, sink, TimeSpan.FromSeconds(5), clock);
+        var proxy = scheduler.StartBattle(34, 1, 2, new Battle(10, 10));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await sink.Messages.Reader.ReadAsync(timeout.Token);
+        Assert.True(SpinWait.SpinUntil(() => scheduler.GetWorkerLoads()[0].WaitingBattles == 1, TimeSpan.FromSeconds(5)));
+        clock.Elapsed = TimeSpan.FromSeconds(5);
+        var end = scheduler.Receiver.GetBattleFinished(34, 1)!;
+        await proxy.FreezeAsync().WaitAsync(timeout.Token);
+        var state = proxy.CaptureState();
+        Assert.Equal(BattleEndReason.ReplyTimeout, state.EndReason);
+        Assert.Null(state.OpenRequest);
+        Assert.Null(state.WaitRemaining);
+        state.Validate();
+        proxy.Resume();
+        Assert.Equal(BattleEndReason.ReplyTimeout, (await end.WaitAsync(timeout.Token)).Reason);
+        Assert.Same(proxy.Completion, proxy.StopAsync());
+    }
+
+    [Fact]
+    public async Task NaturalResultIsHeldUntilItsDurableRecordIsWritten()
+    {
+        var battle = new Battle(new BattleConfig
+        {
+            InitialShips = [new(1, 1, new(3, 3), 0, 0), new(2, 2, new(3, 3), 0, 0)]
+        });
+        var state = GameState.Create(36, 1, 2, battle, 2);
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var scheduler = new BattleScheduler(1, new SnapshotQueue());
+        var proxy = scheduler.RestoreBattle(state, null, Persist);
+        var finished = scheduler.Receiver.GetBattleFinished(36, 1)!;
+        proxy.Resume();
+        try
+        {
+            await blocked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(finished.IsCompleted);
+        }
+        finally
+        {
+            disk.TrySetResult();
+        }
+        var notice = await finished.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(BattleEndReason.Natural, notice.Reason);
+        Assert.Equal(BattleStatus.Draw, notice.Snapshot!.Status);
+        Assert.Equal(1, notice.Step);
+        Assert.Equal(notice.Step, state.CompletedStep);
+        Assert.Null(state.OpenRequest);
+        state.Validate();
+
+        async Task<bool> Persist(BattleProgress progress)
+        {
+            if (progress.EndReason == BattleEndReason.Natural)
+            {
+                blocked.TrySetResult();
+                await disk.Task;
+            }
+            state = progress.Apply(state);
+            return true;
+        }
+    }
+
+    [Fact]
+    public async Task DisposingDurableSchedulerDoesNotRunOrdersOrWaitForDiskToRecover()
+    {
+        using var scheduler = new BattleScheduler(1, new SnapshotQueue());
+        var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var proxy = scheduler.RestoreBattle(GameState.Create(35, 1, 2, new Battle(10, 10), 2), null, _ =>
+        {
+            failed.TrySetResult();
+            return Task.FromResult(false);
+        });
+        proxy.Resume();
+        await failed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Run(scheduler.Dispose).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(scheduler.Receiver.IsParticipant(35, 1));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => proxy.StopAsync());
+    }
+
+    [Fact]
+    public async Task FaultDuringAnUnmanagedQuantumWakesThePendingFreeze()
+    {
+        using var exit = new ManualResetEventSlim();
+        using var entered = new ManualResetEventSlim();
+        var battle = new Battle(new BattleConfig
+        {
+            MeteoriteSpawnPeriod = 1, MeteoriteSpawns = [new(new(3, 3), 0)]
+        });
+        battle.EventRecorded += entry =>
+        {
+            if (entry.Kind == BattleEventKind.MeteoriteSpawned)
+            {
+                entered.Set();
+                exit.Wait(TimeSpan.FromSeconds(5));
+                throw new InvalidOperationException("The legacy battle failed.");
+            }
+        };
+        using var scheduler = new BattleScheduler(1, new SnapshotQueue());
+        var proxy = scheduler.StartBattle(40, 1, 2, battle);
+        Task freeze;
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            freeze = proxy.FreezeAsync();
+            Assert.False(freeze.IsCompleted);
+        }
+        finally
+        {
+            exit.Set();
+        }
+        await freeze.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("The legacy battle failed.", (await Assert.ThrowsAsync<InvalidOperationException>(() => proxy.Completion)).Message);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => proxy.FreezeAsync());
     }
 
     private static GameState RoundTrip(GameState state) =>

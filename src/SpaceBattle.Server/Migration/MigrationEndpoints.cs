@@ -17,9 +17,11 @@ internal static class MigrationEndpoints
             await service.CreateAsync(id, request, capacity, timeout);
             return Results.Created($"/ws/battles/{id}", new { battleId = id });
         }));
-        control.MapPost("/{id:int}/save", (int id) => RunAsync(async () =>
+        control.MapPost("/{id:int}/save", (HttpContext context, int id) => RunAsync(async () =>
         {
             var snapshot = await service.CheckpointAsync(id);
+            context.Response.Headers["X-SpaceBattle-Written-Bytes"] =
+                service.BytesWritten.ToString(System.Globalization.CultureInfo.InvariantCulture);
             return Results.Json(snapshot, BattleStore.Json);
         }));
         control.MapPost("/{id:int}/transfer", (HttpContext context, int id) => RunAsync(async () =>

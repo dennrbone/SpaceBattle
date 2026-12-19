@@ -9,7 +9,12 @@ public static class Program
     public static Task Main(string[] args) => Build(args).RunAsync();
 
     public static WebApplication Build(string[] args,
-        IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? collisionStrategies = null)
+        IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? collisionStrategies = null) =>
+        Build(args, collisionStrategies, null);
+
+    internal static WebApplication Build(string[] args,
+        IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? collisionStrategies,
+        Func<IBattleSnapshotSink, IBattleSnapshotSink>? decorateSnapshots)
     {
         var builder = WebApplication.CreateBuilder(args);
         var settings = builder.Configuration.GetSection("BattleServer");
@@ -47,7 +52,8 @@ public static class Program
         }
 
         var migration = settings["DataDirectory"] is { Length: > 0 } ? new MigrationOptions(settings) : null;
-        builder.Services.AddSingleton(_ => new BattleScheduler(workers, snapshots, replyTimeout ?? Timeout.InfiniteTimeSpan,
+        var sink = decorateSnapshots?.Invoke(snapshots) ?? snapshots;
+        builder.Services.AddSingleton(_ => new BattleScheduler(workers, sink, replyTimeout ?? Timeout.InfiniteTimeSpan,
             TimeProvider.System, incomingCapacity));
         if (migration is not null)
         {

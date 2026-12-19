@@ -101,7 +101,7 @@ public sealed partial class GameProxy
             BeginStop(BattleEndReason.ReplyTimeout);
         if (Stopping)
             return ReplyReceipt.BattleClosed;
-        if (detached || managed && !durableAdmission)
+        if (detached || managed && !durableAdmission || publication is not null)
             return ReplyReceipt.RetryLater;
 
         var active = cycle!;
@@ -269,6 +269,11 @@ public sealed partial class GameProxy
         }
         if (PauseAtBoundary())
             return;
+        if (publication is { } pending)
+        {
+            BeginPublication(pending);
+            return;
+        }
         if (incoming.Count != 0)
         {
             // A route may already have yielded to the old owner, even if the transfer was just canceled.
@@ -277,19 +282,21 @@ public sealed partial class GameProxy
         }
         if (Stopping && mailbox.Count == 0 && !cycle!.HasPendingOrders)
         {
-            if (cycle is { } finished)
+            if (persistProgress is not null && !committedFinish)
             {
-                if (endReason == BattleEndReason.Faulted)
-                {
-                    ReleaseBattle(null);
-                    completion.SetException(new InvalidOperationException("The restored battle ended with a fault."));
-                }
-                else
-                {
-                    var result = finished.Battle.GetSnapshot();
-                    ReleaseBattle(result);
-                    completion.SetResult(result);
-                }
+                BeginPublication(new PendingPublication(null));
+                return;
+            }
+            if (endReason == BattleEndReason.Faulted)
+            {
+                ReleaseBattle(null);
+                completion.SetException(commandFailure ?? new InvalidOperationException("The restored battle ended with a fault."));
+            }
+            else
+            {
+                var result = cycle.Battle.GetSnapshot();
+                ReleaseBattle(result);
+                completion.SetResult(result);
             }
             return;
         }
@@ -322,9 +329,14 @@ public sealed partial class GameProxy
                 {
                     var snapshot = active.Battle.GetSnapshot();
                     var request = new BattleSnapshotRequest(battleId, receipts.Player1Id, receipts.Player2Id, snapshot);
-                    services!.Snapshots.Enqueue(request);
+                    if (persistProgress is not null)
+                    {
+                        active.Open(snapshot.Step);
+                        BeginPublication(new PendingPublication(request));
+                        return;
+                    }
+                    PublishRequest(request);
                     active.Open(snapshot.Step);
-                    openRequest = request;
                     running = false;
                     ScheduleReady();
                     return;
@@ -360,8 +372,14 @@ public sealed partial class GameProxy
                 StopAccepting(BattleEndReason.Faulted);
                 incoming.Clear();
                 mailbox.Clear();
-                ReleaseBattle(null);
-                completion.SetException(error);
+                commandFailure = error;
+                if (persistProgress is not null)
+                    BeginPublication(new PendingPublication(null));
+                else
+                {
+                    ReleaseBattle(null);
+                    completion.SetException(error);
+                }
             }
         }
     }

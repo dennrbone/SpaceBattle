@@ -8,6 +8,7 @@ namespace SpaceBattle.Server;
 
 internal sealed class BattleMigration : BackgroundService
 {
+    private const int CheckpointInterval = 128;
     private readonly ConcurrentDictionary<int, Slot> games = new();
     private readonly ConcurrentDictionary<Guid, TransferTicket> tickets = new();
     private readonly MigrationOptions options;
@@ -50,6 +51,7 @@ internal sealed class BattleMigration : BackgroundService
                 if (journal.Staged is { } stage)
                     Validate(stage.Snapshot, id);
 
+                slot.Sequence = journal.ProgressSequence;
                 slot.Journal = journal;
                 if (journal.Ownership == LocalOwnership.Preparing)
                 {
@@ -136,7 +138,7 @@ internal sealed class BattleMigration : BackgroundService
             {
                 var state = game.CaptureState();
                 Validate(state, id);
-                await SaveAsync(slot, journal with { Snapshot = state });
+                await SaveCheckpointAsync(slot, journal with { Snapshot = state });
                 return state;
             }
             finally
@@ -169,12 +171,7 @@ internal sealed class BattleMigration : BackgroundService
             try
             {
                 return await game.ReceiveAtBoundaryAsync(player, step, messageId, orders,
-                    state => SaveAsync(slot, journal with { Snapshot = state }));
-            }
-            catch (Exception error) when (StorageOrSnapshotError(error))
-            {
-                logger.LogWarning(error, "Unable to persist a packet for battle {BattleId}.", id);
-                return (ReplyReceipt.RetryLater, null);
+                    progress => PersistProgressAsync(slot, progress));
             }
             finally
             {
@@ -191,10 +188,13 @@ internal sealed class BattleMigration : BackgroundService
     internal Uri? GetReconnectAddress(int id, int playerId)
     {
         if (!games.TryGetValue(id, out var slot) || slot.Unavailable ||
-            slot.Journal is not { Ownership: LocalOwnership.Forwarded, Snapshot: { } state } journal ||
-            (!players.TryGetValue(playerId, out var login) || !(
+            slot.Journal is not { Ownership: LocalOwnership.Forwarded } journal)
+            return null;
+
+        var state = journal.Snapshot!;
+        if (!players.TryGetValue(playerId, out var login) || !(
                 playerId == state.Player1Id && login == state.Player1Login ||
-                playerId == state.Player2Id && login == state.Player2Login)))
+                playerId == state.Player2Id && login == state.Player2Login))
             return null;
 
         var peer = options.Peers[Current(journal).Target].AgentAddress;
@@ -241,7 +241,7 @@ internal sealed class BattleMigration : BackgroundService
                 {
                     initial = game.CaptureState();
                     Validate(initial, id);
-                    await SaveAsync(slot, journal.Change(ticket, TransferPhase.Preparing) with
+                    await SaveCheckpointAsync(slot, journal.Change(ticket, TransferPhase.Preparing) with
                     {
                         Ownership = LocalOwnership.Preparing,
                         CurrentTransfer = ticket.TransferId,
@@ -265,22 +265,21 @@ internal sealed class BattleMigration : BackgroundService
             try
             {
                 var staged = await transport.SendAsync("stage", ticket, new TransferOffer(ticket, initial));
-                if (staged?.Phase != TransferPhase.Staged)
+                if (staged!.Phase != TransferPhase.Staged)
                     throw new InvalidOperationException("The target did not stage the battle.");
                 await ReleaseAsync(slot, ticket, initial);
             }
             catch (Exception error) when (PeerError(error) || StorageOrSnapshotError(error) || error is InvalidOperationException)
             {
                 logger.LogWarning(error, "Transfer {TransferId} could not reach the ownership boundary.", ticket.TransferId);
-                slot.Rollback = ticket;
-                if (await AbortSourceAsync(slot, ticket))
-                    return new MigrationResult(ticket, TransferPhase.Aborted);
+                await AbortSourceAsync(slot, ticket);
             }
         }
 
         await ConfirmAsync(slot, ticket);
         var result = GetStatus(id, ticket.TransferId)!;
-        return result with { PauseMilliseconds = pausedAt is long stamp ? Stopwatch.GetElapsedTime(stamp).TotalMilliseconds : null };
+        return result.Phase == TransferPhase.Aborted || pausedAt is null ? result :
+            result with { PauseMilliseconds = Stopwatch.GetElapsedTime(pausedAt.Value).TotalMilliseconds };
     }
 
     private async Task ReleaseAsync(Slot slot, TransferTicket ticket, GameState initial)
@@ -294,7 +293,7 @@ internal sealed class BattleMigration : BackgroundService
             var final = game.CaptureState();
             Validate(final, ticket.BattleId);
             ValidateFinal(initial, final);
-            await SaveAsync(slot, journal.Change(ticket, TransferPhase.Released) with
+            await SaveCheckpointAsync(slot, journal.Change(ticket, TransferPhase.Released) with
             {
                 Ownership = LocalOwnership.Released,
                 Epoch = ticket.Epoch,
@@ -309,25 +308,29 @@ internal sealed class BattleMigration : BackgroundService
         }
     }
 
-    private async Task<bool> AbortSourceAsync(Slot slot, TransferTicket ticket)
+    private async Task AbortSourceAsync(Slot slot, TransferTicket ticket)
     {
         await slot.Gate.WaitAsync();
         try
         {
             var journal = RequireJournal(slot);
             if (journal.Ownership != LocalOwnership.Preparing || journal.CurrentTransfer != ticket.TransferId)
+                return;
+            try
             {
-                slot.Rollback = null;
-                return journal.Find(ticket.TransferId)?.Phase == TransferPhase.Aborted;
+                await SaveAsync(slot, journal.Change(ticket, TransferPhase.Aborted) with
+                {
+                    Ownership = LocalOwnership.Owned,
+                    CurrentTransfer = null
+                });
             }
-            await SaveAsync(slot, journal.Change(ticket, TransferPhase.Aborted) with
+            catch (Exception error) when (StorageOrSnapshotError(error))
             {
-                Ownership = LocalOwnership.Owned,
-                CurrentTransfer = null
-            });
+                slot.Rollback = ticket;
+                throw;
+            }
             slot.Rollback = null;
-            slot.Game!.Resume();
-            return true;
+            slot.Game?.Resume();
         }
         finally
         {
@@ -340,9 +343,10 @@ internal sealed class BattleMigration : BackgroundService
         await slot.Confirmation.WaitAsync();
         try
         {
-            if (slot.Journal is not { Ownership: LocalOwnership.Released, Snapshot: { } final } journal ||
+            if (slot.Journal is not { Ownership: LocalOwnership.Released } journal ||
                 journal.CurrentTransfer != ticket.TransferId)
                 return;
+            var final = journal.Snapshot!;
             try
             {
                 var remote = await transport.SendAsync("status", ticket);
@@ -399,13 +403,9 @@ internal sealed class BattleMigration : BackgroundService
                 throw new InvalidOperationException("The local journal is unavailable.");
             var journal = slot.Journal ?? BattleJournal.Empty(ticket.BattleId);
             Reserve(ticket);
-            if (journal.Find(ticket.TransferId) is { } prior)
-            {
-                if (prior.Ticket != ticket)
-                    throw new InvalidOperationException("The transfer ticket conflicts with the journal.");
-                if (prior.Phase is TransferPhase.Committed or TransferPhase.Aborted || operation == "stage")
-                    return new MigrationResult(ticket, prior.Phase);
-            }
+            if (journal.Find(ticket.TransferId) is { } prior &&
+                (prior.Phase is TransferPhase.Committed or TransferPhase.Aborted || operation == "stage"))
+                return new MigrationResult(ticket, prior.Phase);
 
             switch (operation)
             {
@@ -428,7 +428,7 @@ internal sealed class BattleMigration : BackgroundService
                         // A subsequent handoff is possible only after the previous target committed.
                         journal = journal.Change(Current(journal), TransferPhase.Committed);
                     }
-                    await SaveAsync(slot, journal.Change(ticket, TransferPhase.Committed) with
+                    await SaveCheckpointAsync(slot, journal.Change(ticket, TransferPhase.Committed) with
                     {
                         Ownership = LocalOwnership.Owned,
                         CurrentTransfer = null,
@@ -456,7 +456,7 @@ internal sealed class BattleMigration : BackgroundService
         }
     }
 
-    private static void ValidateFinal(GameState initial, GameState final)
+    internal static void ValidateFinal(GameState initial, GameState final)
     {
         // While frozen, the only changes allowed between stage and commit are admissions.
         if (initial.BattleId != final.BattleId || initial.Player1Id != final.Player1Id || initial.Player2Id != final.Player2Id ||
@@ -485,11 +485,13 @@ internal sealed class BattleMigration : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
-        while (await timer.WaitForNextTickAsync(stoppingToken))
+        // This method owns the timer. Cancellation ends the loop before disposal.
+        while (true)
         {
+            await timer.WaitForNextTickAsync(stoppingToken);
             var pending = games.Values.Where(slot => !slot.Unavailable && slot.Journal is { } journal &&
                 (slot.Rollback is not null || journal.Ownership == LocalOwnership.Released ||
-                    journal.Transfers.Any(NeedsAbort))).Select(ReconcileAsync);
+                    journal.Transfers.Any(NeedsAbort) || NeedsCheckpoint(slot, journal))).Select(ReconcileAsync);
             await Task.WhenAll(pending);
         }
     }
@@ -511,7 +513,7 @@ internal sealed class BattleMigration : BackgroundService
             try
             {
                 if (journal.Ownership == LocalOwnership.Owned)
-                    await SaveAsync(slot, journal with { Snapshot = game.CaptureState() });
+                    await SaveCheckpointAsync(slot, journal with { Snapshot = game.CaptureState() });
             }
             catch (Exception error) when (StorageOrSnapshotError(error))
             {
@@ -529,6 +531,10 @@ internal sealed class BattleMigration : BackgroundService
         }
     }
 
+    private static bool NeedsCheckpoint(Slot slot, BattleJournal journal) =>
+        journal.Ownership == LocalOwnership.Owned &&
+        Volatile.Read(ref slot.Sequence) - journal.ProgressSequence >= CheckpointInterval;
+
     private async Task ReconcileAsync(Slot slot)
     {
         if (slot.Rollback is { } rollback)
@@ -544,6 +550,17 @@ internal sealed class BattleMigration : BackgroundService
         }
 
         var journal = slot.Journal!;
+        if (NeedsCheckpoint(slot, journal))
+        {
+            try
+            {
+                await CheckpointAsync(journal.BattleId);
+            }
+            catch (Exception error) when (StorageOrSnapshotError(error) || error is InvalidOperationException)
+            {
+                logger.LogDebug(error, "Unable to compact progress for battle {BattleId}.", journal.BattleId);
+            }
+        }
         if (journal.Ownership == LocalOwnership.Released)
             await ConfirmAsync(slot, Current(journal));
         foreach (var entry in journal.Transfers.Where(NeedsAbort))
@@ -551,7 +568,7 @@ internal sealed class BattleMigration : BackgroundService
             try
             {
                 var remote = await transport.SendAsync("abort", entry.Ticket);
-                if (remote?.Phase != TransferPhase.Aborted)
+                if (remote!.Phase != TransferPhase.Aborted)
                     continue;
 
                 await slot.Gate.WaitAsync();
@@ -578,7 +595,7 @@ internal sealed class BattleMigration : BackgroundService
     private void Activate(Slot slot)
     {
         var state = slot.Journal!.Snapshot!;
-        slot.Game = scheduler.RestoreBattle(state, strategies);
+        slot.Game = scheduler.RestoreBattle(state, strategies, progress => PersistProgressAsync(slot, progress));
         if (state.OpenRequest is { } open)
             snapshots.Enqueue(open);
         slot.Game.Resume();
@@ -596,6 +613,43 @@ internal sealed class BattleMigration : BackgroundService
     {
         if (tickets.GetOrAdd(ticket.TransferId, ticket) != ticket)
             throw new InvalidOperationException("The transfer ID is already reserved for a different operation.");
+    }
+
+    internal long BytesWritten => store.BytesWritten;
+
+    private async Task<bool> PersistProgressAsync(Slot slot, BattleProgress progress)
+    {
+        // A proxy writing from its worker boundary holds execution until the write returns.
+        // Ownership operations wait for that boundary before changing the checkpoint or epoch.
+        var journal = slot.Journal!;
+        var sequence = checked(slot.Sequence + 1);
+        try
+        {
+            await store.AppendAsync(journal.BattleId, journal.Epoch, sequence, progress).ConfigureAwait(false);
+            Volatile.Write(ref slot.Sequence, sequence);
+            return true;
+        }
+        catch (Exception error) when (StorageOrSnapshotError(error))
+        {
+            logger.LogWarning(error, "Unable to persist progress {Sequence} for battle {BattleId}.", sequence, journal.BattleId);
+            return false;
+        }
+    }
+
+    private async Task SaveCheckpointAsync(Slot slot, BattleJournal journal)
+    {
+        var checkpoint = journal with { ProgressSequence = slot.Sequence };
+        await SaveAsync(slot, checkpoint);
+        if (slot.Game is { } game)
+            game.CheckpointSaved(checkpoint.Snapshot!);
+        try
+        {
+            store.Prune(journal.BattleId, checkpoint.ProgressSequence);
+        }
+        catch (Exception error) when (StorageOrSnapshotError(error))
+        {
+            logger.LogDebug(error, "Unable to remove covered progress records for battle {BattleId}.", journal.BattleId);
+        }
     }
 
     private async Task SaveAsync(Slot slot, BattleJournal journal)
@@ -630,6 +684,7 @@ internal sealed class BattleMigration : BackgroundService
         internal readonly SemaphoreSlim Gate = new(1, 1);
         internal readonly SemaphoreSlim Confirmation = new(1, 1);
         internal volatile BattleJournal? Journal;
+        internal long Sequence;
         internal volatile bool Unavailable;
         internal volatile TransferTicket? Rollback;
         internal GameProxy? Game;

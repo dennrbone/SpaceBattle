@@ -31,10 +31,11 @@ public sealed record GameState(int Version, int BattleId, int Player1Id, int Pla
         Require(BattleId > 0 && Player1Id != Player2Id && PacketCapacity > 0, "Invalid battle identity or capacity.");
         Require(Battle is not null && Cycle is not null && Accepted is not null && Mailbox is not null && Incoming is not null,
             "Incomplete game snapshot.");
-        Require(ReplyTimeout is null || ReplyTimeout > TimeSpan.Zero &&
-            ReplyTimeout <= TimeSpan.FromMilliseconds(uint.MaxValue - 1), "Invalid reply timeout.");
-        Require(WaitRemaining is null || WaitRemaining >= TimeSpan.Zero && WaitRemaining <= ReplyTimeout &&
-            Cycle!.OpenStep is not null && Cycle.RemainingTicks == 0 && Cycle.RepliedPlayers?.Length < 2 && EndReason is null,
+        Require(ReplyTimeout is not { } timeout || timeout > TimeSpan.Zero &&
+            timeout <= TimeSpan.FromMilliseconds(uint.MaxValue - 1), "Invalid reply timeout.");
+        Require(WaitRemaining is not { } remaining || ReplyTimeout is { } limit &&
+            remaining >= TimeSpan.Zero && remaining <= limit &&
+            Cycle!.OpenStep is not null && Cycle.RemainingTicks == 0 && Cycle.RepliedPlayers is { Length: < 2 } && EndReason is null,
             "Invalid remaining reply time.");
         Require(EndReason != BattleEndReason.Natural || Battle!.Status != BattleStatus.InProgress, "Invalid final status.");
         Require(EndReason is not null || Battle!.Status == BattleStatus.InProgress, "Missing end reason.");

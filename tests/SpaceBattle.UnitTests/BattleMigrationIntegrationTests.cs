@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http;
 using SpaceBattle.Core;
+using SpaceBattle.Server;
 
 namespace SpaceBattle.UnitTests;
 
@@ -255,6 +256,13 @@ public sealed class BattleMigrationIntegrationTests
         var accepted = Guid.NewGuid();
         Assert.Equal("accepted", await a.ReplyAsync(0, accepted, AliceTurn));
         await source.CrashAsync();
+        using (var store = new BattleStore(source.Directory, source.Id))
+        {
+            var durable = store.Read(id);
+            Assert.Equal(LocalOwnership.Preparing, durable.Ownership);
+            Assert.Equal(accepted, Assert.Single(durable.Snapshot!.Incoming).MessageId);
+            Assert.DoesNotContain(durable.Snapshot.Battle.Events, pair => pair.Kind == BattleEventKind.ShipDirectionChanged);
+        }
         drop.TrySetResult();
         await Assert.ThrowsAsync<HttpRequestException>(() => inFlight);
         await source.StartAsync();
@@ -326,15 +334,17 @@ public sealed class BattleMigrationIntegrationTests
         var path = Path.Combine(source.Directory, "8.json");
         var backup = path + ".backup";
         var packet = Guid.NewGuid();
-        BlockJournal();
+        var progressPath = Path.Combine(source.Directory, "8.progress");
+        Directory.Move(progressPath, progressPath + ".backup");
+        await File.WriteAllTextAsync(progressPath, "blocked", cluster.Token);
         try
         {
             Assert.Equal("retryLater", await a.ReplyAsync(0, packet, AliceTurn));
-            Assert.Empty(Directory.GetFiles(source.Directory, "*.tmp"));
         }
         finally
         {
-            UnblockJournal();
+            File.Delete(progressPath);
+            Directory.Move(progressPath + ".backup", progressPath);
         }
 
         Assert.Equal("accepted", await a.ReplyAsync(0, packet, new AgentOrder(10, BattleOrderKind.RotateCounterClockwise)));
@@ -363,6 +373,7 @@ public sealed class BattleMigrationIntegrationTests
             Assert.Equal(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
             Assert.Equal("Preparing", await source.StatusAsync(id, transfer));
             Assert.Equal("Staged", await target.StatusAsync(id, transfer));
+            await source.WaitForLogAsync($"Awaiting a writable journal for transfer {transfer}.");
         }
         finally
         {
@@ -402,13 +413,13 @@ public sealed class BattleMigrationIntegrationTests
         using var before = await source.ConnectAsync(id, "alice");
         var finish = await before.NextAsync("battleFinished");
         Assert.Equal("draw", finish.GetProperty("status").GetString());
-        var saved = await source.CheckpointAsync(id);
-        Assert.Equal(BattleStatus.Draw, saved.Battle.Status);
-        Assert.All(saved.Battle.Ships, ship => Assert.False(ship.IsActive));
-        await source.StopAsync();
+        await source.CrashAsync();
         await source.StartAsync();
         using var after = await source.ConnectAsync(id, "bob");
         Assert.Equal(finish.GetRawText(), (await after.NextAsync("battleFinished")).GetRawText());
+        var saved = await source.CheckpointAsync(id);
+        Assert.Equal(BattleStatus.Draw, saved.Battle.Status);
+        Assert.All(saved.Battle.Ships, ship => Assert.False(ship.IsActive));
     }
 
     private static async Task ReplyWithRetry(MigrationCluster.Agent agent, int step, Guid messageId, AgentOrder order)

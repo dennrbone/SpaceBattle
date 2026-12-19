@@ -12,7 +12,7 @@ internal sealed record TransferTicket(Guid TransferId, int BattleId, int Source,
 internal sealed record TransferEntry(TransferTicket Ticket, TransferPhase Phase, bool AbortDelivered = false);
 
 internal sealed record BattleJournal(int Version, int BattleId, long Epoch, LocalOwnership Ownership,
-    Guid? CurrentTransfer, GameState? Snapshot, TransferEntry[] Transfers, TransferOffer? Staged)
+    Guid? CurrentTransfer, GameState? Snapshot, TransferEntry[] Transfers, TransferOffer? Staged, long ProgressSequence = 0)
 {
     internal const int CurrentVersion = 1;
 
@@ -28,7 +28,7 @@ internal sealed record BattleJournal(int Version, int BattleId, long Epoch, Loca
 
     internal void Validate(int id, int node)
     {
-        if (Version != CurrentVersion || BattleId != id || BattleId <= 0 || Epoch < 0 ||
+        if (Version != CurrentVersion || BattleId != id || BattleId <= 0 || Epoch < 0 || ProgressSequence < 0 ||
             !Enum.IsDefined(Ownership) || Transfers is null ||
             (Ownership == LocalOwnership.Vacant) != (Snapshot is null) ||
             Snapshot is not null && Snapshot.BattleId != id)
@@ -78,6 +78,9 @@ internal sealed class BattleStore : IDisposable
 {
     private readonly string directory;
     private readonly FileStream lease;
+    private long bytesWritten;
+
+    internal long BytesWritten => Interlocked.Read(ref bytesWritten);
 
     internal BattleStore(string directory, int node)
     {
@@ -109,30 +112,97 @@ internal sealed class BattleStore : IDisposable
 
     internal BattleJournal Read(int id)
     {
-        var file = JsonSerializer.Deserialize<StoredBattle>(File.ReadAllBytes(PathFor(id)), Json)
+        var journal = ReadFile<BattleJournal>(PathFor(id));
+        foreach (var (sequence, path) in Records(id))
+        {
+            if (sequence <= journal.ProgressSequence)
+                continue;
+            if (sequence != checked(journal.ProgressSequence + 1) ||
+                journal.Ownership is not (LocalOwnership.Owned or LocalOwnership.Preparing) ||
+                journal.Snapshot is null)
+                throw new InvalidDataException("Progress does not follow the ownership checkpoint.");
+
+            var stored = ReadFile<ProgressRecord>(path);
+            if (stored.Version != 1 || stored.BattleId != id || stored.Epoch != journal.Epoch ||
+                stored.Sequence != sequence || stored.Progress is null)
+                throw new InvalidDataException("Invalid progress record.");
+            journal = journal with { Snapshot = stored.Progress.Apply(journal.Snapshot), ProgressSequence = sequence };
+        }
+        return journal;
+    }
+
+    private static T ReadFile<T>(string path) where T : class
+    {
+        var file = JsonSerializer.Deserialize<StoredBattle>(File.ReadAllBytes(path), Json)
             ?? throw new InvalidDataException("Empty battle file.");
         if (file.Content is null || !string.Equals(file.Sha256, Convert.ToHexString(SHA256.HashData(file.Content)),
                 StringComparison.Ordinal))
             throw new InvalidDataException("Battle file checksum mismatch.");
-        return JsonSerializer.Deserialize<BattleJournal>(file.Content, Json)
+        return JsonSerializer.Deserialize<T>(file.Content, Json)
             ?? throw new InvalidDataException("Empty battle journal.");
     }
 
-    internal async Task WriteAsync(BattleJournal journal)
+    internal Task WriteAsync(BattleJournal journal) => WriteFileAsync(PathFor(journal.BattleId), journal, overwrite: true);
+
+    internal Task AppendAsync(int id, long epoch, long sequence, BattleProgress progress)
     {
-        var path = PathFor(journal.BattleId);
+        var path = ProgressDirectory(id);
+        Directory.CreateDirectory(path);
+        return WriteFileAsync(Path.Combine(path, $"{sequence}.json"),
+            new ProgressRecord(1, id, epoch, sequence, progress), overwrite: false);
+    }
+
+    // Deleting covered records is safe only after replacing the checkpoint.
+    internal void Prune(int id, long through)
+    {
+        foreach (var (sequence, path) in Records(id))
+        {
+            if (sequence <= through)
+                File.Delete(path);
+        }
+    }
+
+    private IEnumerable<(long Sequence, string Path)> Records(int id)
+    {
+        var path = ProgressDirectory(id);
+        // Missing directories are normal for a freshly created or legacy checkpoint.
+        // Enumeration errors from an existing directory must prevent recovery.
+        string[] paths;
+        try
+        {
+            paths = Directory.GetFiles(path, "*.json");
+        }
+        catch (DirectoryNotFoundException) when (!File.Exists(path))
+        {
+            return [];
+        }
+        return paths.Select(file => (ReadSequence(file), file)).OrderBy(record => record.Item1);
+    }
+
+    private static long ReadSequence(string file)
+    {
+        if (!long.TryParse(Path.GetFileNameWithoutExtension(file), out var sequence) || sequence <= 0)
+            throw new InvalidDataException("Invalid progress record path.");
+        return sequence;
+    }
+
+    private async Task WriteFileAsync<T>(string path, T value, bool overwrite)
+    {
         var temporary = path + $".{Guid.NewGuid():N}.tmp";
-        var content = JsonSerializer.SerializeToUtf8Bytes(journal, Json);
+        var content = JsonSerializer.SerializeToUtf8Bytes(value, Json);
         var envelope = new StoredBattle(Convert.ToHexString(SHA256.HashData(content)), content);
         try
         {
+            long length;
             await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                 bufferSize: 4096, useAsync: true))
             {
                 await JsonSerializer.SerializeAsync(stream, envelope, Json).ConfigureAwait(false);
                 stream.Flush(flushToDisk: true);
+                length = stream.Length;
             }
-            File.Move(temporary, path, overwrite: true);
+            File.Move(temporary, path, overwrite);
+            Interlocked.Add(ref bytesWritten, length);
         }
         catch
         {
@@ -142,6 +212,9 @@ internal sealed class BattleStore : IDisposable
             throw;
         }
     }
+
+    private string ProgressDirectory(int id) => Path.Combine(directory, $"{id}.progress");
+    private sealed record ProgressRecord(int Version, int BattleId, long Epoch, long Sequence, BattleProgress Progress);
 
     private string PathFor(int id) => Path.Combine(directory, $"{id}.json");
 

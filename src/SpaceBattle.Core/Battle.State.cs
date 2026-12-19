@@ -20,8 +20,14 @@ public sealed partial class Battle
             InitialShips = config.InitialShips.ToArray(),
             MeteoriteSpawns = config.MeteoriteSpawns.ToArray()
         };
+        var frame = CaptureFrame(0);
         return new BattleState(settings, config.CollisionStrategies?.Keys.Order(StringComparer.Ordinal).ToArray() ?? [],
-            step, Status, WinnerPlayerId, nextObjectId, meteoriteSpawnIndex,
+            frame.Step, frame.Status, frame.WinnerPlayerId, frame.NextObjectId, frame.MeteoriteSpawnIndex,
+            frame.Ships, frame.Rockets, frame.Meteorites, frame.Orders, frame.Events);
+    }
+
+    internal BattleFrame CaptureFrame(int fromEvent) =>
+        new(step, Status, WinnerPlayerId, nextObjectId, meteoriteSpawnIndex,
             ships.Values.Select(ship => new ShipState(ship.Id, ship.PlayerId, ship.Position, ship.Direction,
                 (double)ship.Item.GetValue("Speed"), (double)ship.Item.GetValue("BaseDirection"),
                 (int)ship.Item.GetValue("DirectionStep"), ship.Fuel, ship.Rockets, ship.IsTanker, ship.IsActive,
@@ -30,8 +36,7 @@ public sealed partial class Battle
                 rocket.Direction, (double)rocket.Item.GetValue("Speed"))).ToArray(),
             meteorites.Select(meteorite => new MeteoriteState(meteorite.Id, meteorite.Position,
                 meteorite.Direction, (double)meteorite.Item.GetValue("Speed"))).ToArray(),
-            orders.Select(OrderState.From).ToArray(), events.ToArray());
-    }
+            orders.Select(OrderState.From).ToArray(), events.GetRange(fromEvent, events.Count - fromEvent).ToArray());
 
     internal static Battle Restore(BattleState state, IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies)
     {

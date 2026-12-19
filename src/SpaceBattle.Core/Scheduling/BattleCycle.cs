@@ -29,6 +29,8 @@ internal sealed class BattleCycle(Battle battle)
             : ReplyReceipt.UnknownGeneration;
     }
 
+    internal int[] CaptureReplies() => repliedPlayers.ToArray();
+
     public bool HasReplied(int playerId) => repliedPlayers.Contains(playerId);
 
     public void RecordReply(int playerId) => repliedPlayers.Add(playerId);
