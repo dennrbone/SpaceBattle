@@ -26,6 +26,7 @@ public sealed class Ship
         Id = id;
         PlayerId = playerId;
         IsTanker = isTanker;
+        Item = new GameItem($"Ship:{id}");
         Item.SetValue(nameof(PlayerId), playerId);
         Position = position;
         Item.SetValue("BaseDirection", direction);
@@ -40,7 +41,7 @@ public sealed class Ship
     public int PlayerId { get; }
     public bool IsTanker { get; }
     public bool IsActive { get; internal set; } = true;
-    internal IGameItem Item { get; } = new GameItem();
+    internal IGameItem Item { get; }
 
     public Vector2D Position
     {
