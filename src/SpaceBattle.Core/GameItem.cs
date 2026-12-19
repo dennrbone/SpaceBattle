@@ -1,8 +1,10 @@
 namespace SpaceBattle.Core;
 
-public sealed class GameItem : IGameItem
+public sealed class GameItem(string? id = null) : IGameItem
 {
     private readonly Dictionary<string, object> values = new(StringComparer.Ordinal);
+
+    public string? Id { get; } = id;
 
     public object GetValue(string key) => values[key];
 

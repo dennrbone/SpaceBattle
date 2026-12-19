@@ -28,6 +28,8 @@ public sealed class BattleScope
         internal set => current.Value = value;
     }
 
+    public GameTransactionManager Transactions { get; } = new();
+
     internal BattleScope(Battlefield field, int? movementFuelCost, string? movementJson = null)
         : this(new BattleConfig { MovementFuelCost = movementFuelCost, MovementJson = movementJson }, field)
     {
@@ -53,6 +55,7 @@ public sealed class BattleScope
         }
         if (config.RocketAmmoCost is int ammoCost)
             Register(nameof(RocketAmmoCost), (_, _) => new RocketAmmoCost(ammoCost));
+        Register("FuelTransferRequest", (_, _) => new FuelTransferRequest(0));
         Register("FuelTransferLimit", (_, _) => new FuelTransferLimit(config.MaxFuelTransfer));
         Register("RotationSettings", (_, _) => RotationSettings.FromStep(config.RotationStepRadians));
         Register("IMovingObject.Position.Set", (_, args) => new ActionCommand(() =>
@@ -74,6 +77,7 @@ public sealed class BattleScope
         var rotateCwJson = GetRuleJson(config, "RotateClockwise") ?? """["Commands.RotateClockwise"]""";
         var rotateCcwJson = GetRuleJson(config, "RotateCounterClockwise") ?? """["Commands.RotateCounterClockwise"]""";
         var straightMoveJson = GetRuleJson(config, "StraightMove") ?? """["Commands.Move"]""";
+        var refuelJson = GetRuleJson(config, "Refuel") ?? """["Commands.TransferFuel"]""";
 
         configuring = true;
         configure?.Invoke(this);
@@ -83,12 +87,14 @@ public sealed class BattleScope
         var rotateCwOperations = LoadRuleOperations("RotateClockwise", rotateCwJson, "Commands.", "Commands.RotateClockwise");
         var rotateCcwOperations = LoadRuleOperations("RotateCounterClockwise", rotateCcwJson, "Commands.", "Commands.RotateCounterClockwise");
         var straightMoveOperations = LoadRuleOperations("StraightMove", straightMoveJson, "Commands.", "Commands.Move");
+        var refuelOperations = LoadRuleOperations("Refuel", refuelJson, "Commands.", "Commands.TransferFuel");
 
         Register("Movement.config", (_, _) => movementOperations);
         Register("Fire.config", (_, _) => fireOperations);
         Register("RotateClockwise.config", (_, _) => rotateCwOperations);
         Register("RotateCounterClockwise.config", (_, _) => rotateCcwOperations);
         Register("StraightMove.config", (_, _) => straightMoveOperations);
+        Register("Refuel.config", (_, _) => refuelOperations);
     }
 
     public T Resolve<T>(string key, params object?[] args) =>
@@ -196,22 +202,31 @@ public sealed class BattleScope
             new ActionCommand(() => active.AddFactory((string)args[0], (Factory)args[1], (string?)args.ElementAtOrDefault(2)));
         scope.Register("Scopes.Current", (_, _) => Current);
         scope.Register("Scopes.Current.Set", (_, args) => new ActionCommand(() => Current = (BattleScope?)args[0]));
+        scope.Register("TransactionManager", (active, _) => active.Transactions);
 
         GeneratedRegistrations.Register(scope);
 
         scope.Register("MacroCommand", (active, args) =>
         {
-            var item = (IGameItem)args[0];
-            var rule = (string)args[1];
+            var rule = (string)args[^1];
             var operations = active.Resolve<string[]>($"{rule}.config");
-            return new MacroCommand(item, buffered =>
-                operations.Select(key => active.Resolve<ICommand>(key, buffered)).ToArray());
+            var items = new IGameItem[args.Length - 1];
+            for (var i = 0; i < items.Length; i++)
+                items[i] = (IGameItem)args[i];
+            return new MacroCommand(items, buffered =>
+            {
+                var commandArgs = new object?[buffered.Count];
+                for (var i = 0; i < buffered.Count; i++)
+                    commandArgs[i] = buffered[i];
+                return operations.Select(key => active.Resolve<ICommand>(key, commandArgs)).ToArray();
+            }, active.Transactions);
         });
         scope.Register("Movement", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "Movement"));
         scope.Register("StraightMove", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "StraightMove"));
         scope.Register("RotateClockwise", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "RotateClockwise"));
         scope.Register("RotateCounterClockwise", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "RotateCounterClockwise"));
         scope.Register("Fire", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "Fire"));
+        scope.Register("Refuel", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], args[1], "Refuel"));
         return scope;
     }
 

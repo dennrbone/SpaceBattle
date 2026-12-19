@@ -16,6 +16,7 @@ public sealed class Rocket
         this.scope = scope;
         Id = id;
         OwnerPlayerId = ownerPlayerId;
+        Item = new GameItem($"Rocket:{id}");
         Item.SetValue("Position", position);
         Item.SetValue("Direction", direction);
         Item.SetValue("Speed", speed);
@@ -23,7 +24,7 @@ public sealed class Rocket
 
     public int Id { get; }
     public int OwnerPlayerId { get; }
-    internal IGameItem Item { get; } = new GameItem();
+    internal IGameItem Item { get; }
     public Vector2D Position => (Vector2D)Item.GetValue("Position");
     public double Direction => (double)Item.GetValue("Direction");
     public Vector2D Velocity => scope.Resolve<Vector2D>("IMovingObject.Velocity", Item);
@@ -39,13 +40,14 @@ public sealed class Meteorite
     {
         this.scope = scope;
         Id = id;
+        Item = new GameItem($"Meteorite:{id}");
         Item.SetValue("Position", position);
         Item.SetValue("Direction", direction);
         Item.SetValue("Speed", speed);
     }
 
     public int Id { get; }
-    internal IGameItem Item { get; } = new GameItem();
+    internal IGameItem Item { get; }
     public Vector2D Position => (Vector2D)Item.GetValue("Position");
     public double Direction => (double)Item.GetValue("Direction");
     public Vector2D Velocity => scope.Resolve<Vector2D>("IMovingObject.Velocity", Item);
