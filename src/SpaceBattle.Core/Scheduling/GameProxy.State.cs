@@ -18,6 +18,7 @@ public sealed partial class GameProxy
     private int committedBattleStep;
     private int committedRequestStep;
     private bool committedFinish;
+    private BattleScopeState? committedScope;
 
     internal bool SavesProgress => persistProgress is not null;
 
@@ -25,6 +26,7 @@ public sealed partial class GameProxy
     {
         managed = true;
         persistProgress = persist;
+        committedScope = cycle!.Battle.Scope.CaptureRegistrations();
         committedEvents = state.Battle.Events.Length;
         committedBattleStep = state.Battle.Step;
         committedRequestStep = state.Cycle.PublishedSteps.LastOrDefault(-1);
@@ -127,6 +129,7 @@ public sealed partial class GameProxy
             committedEvents = state.Battle.Events.Length;
             committedBattleStep = state.Battle.Step;
             committedRequestStep = state.Cycle.PublishedSteps.LastOrDefault(-1);
+            committedScope = state.Battle.Scope;
         }
     }
 
@@ -136,6 +139,7 @@ public sealed partial class GameProxy
         var battle = active.Battle;
         var frame = battle.Step == committedBattleStep && battle.Events.Count == committedEvents
             ? null : battle.CaptureFrame(committedEvents);
+        var scope = battle.Scope.CaptureRegistrations();
         lock (gate)
         {
             var replies = active.CaptureReplies();
@@ -146,7 +150,7 @@ public sealed partial class GameProxy
             return new BattleProgress(frame, committedEvents, active.OpenStep,
                 active.RemainingTicks, replies, opened, endReason, completedStep,
                 replies.Length == 2 ? null : frozenWait, mailbox.Count, incoming.Count + (packet is null ? 0 : 1),
-                packet?.Capture());
+                packet?.Capture(), ReferenceEquals(committedScope, scope) ? null : scope);
         }
     }
 
@@ -176,6 +180,8 @@ public sealed partial class GameProxy
 
     private void MarkProgressSaved(BattleProgress progress)
     {
+        if (progress.Scope is not null)
+            committedScope = progress.Scope;
         if (progress.Frame is { } frame)
         {
             committedEvents = progress.EventOffset + frame.Events.Length;

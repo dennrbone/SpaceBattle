@@ -309,59 +309,11 @@ public sealed partial class GameProxy
 
     internal void RunQuantum()
     {
-        BattleCycle active;
-        BattleOrder[][] packets;
-        bool advance, close;
         try
         {
-            lock (gate)
-            {
-                queued = false;
-                if (transfer is not null || pause is not null || incoming.Count != 0)
-                {
-                    RequestRoute();
-                    return;
-                }
-
-                running = true;
-                active = cycle!;
-                if (!Stopping && active.OpenStep is null)
-                {
-                    var snapshot = active.Battle.GetSnapshot();
-                    var request = new BattleSnapshotRequest(battleId, receipts.Player1Id, receipts.Player2Id, snapshot);
-                    if (persistProgress is not null)
-                    {
-                        active.Open(snapshot.Step);
-                        BeginPublication(new PendingPublication(request));
-                        return;
-                    }
-                    PublishRequest(request);
-                    active.Open(snapshot.Step);
-                    running = false;
-                    ScheduleReady();
-                    return;
-                }
-
-                advance = !Stopping && active.RemainingTicks > 0;
-                close = active.BothReplied;
-                packets = mailbox.Select(packet => packet.Orders).ToArray();
-                mailbox.Clear();
-            }
-
-            active.Execute(packets, advance);
-            lock (gate)
-            {
-                completedStep = active.Battle.Step;
-                active.FinishQuantum(advance, close);
-                if (close)
-                    openRequest = null;
-                if (active.Battle.Status != BattleStatus.InProgress)
-                    StopAccepting(BattleEndReason.Natural);
-                else if (!Stopping && !active.IsReady)
-                    StartWait();
-                running = false;
-                ScheduleReady();
-            }
+            // The queued token keeps the battle attached until the worker enters the quantum.
+            var scope = cycle!.Battle.Scope;
+            new InSeparateScopeCommand(scope, new ActionCommand(ExecuteQuantum)).Execute();
         }
         catch (Exception error)
         {
@@ -381,6 +333,62 @@ public sealed partial class GameProxy
                     completion.SetException(error);
                 }
             }
+        }
+    }
+
+    private void ExecuteQuantum()
+    {
+        BattleCycle active;
+        BattleOrder[][] packets;
+        bool advance, close;
+        lock (gate)
+        {
+            queued = false;
+            if (transfer is not null || pause is not null || incoming.Count != 0)
+            {
+                RequestRoute();
+                return;
+            }
+
+            running = true;
+            active = cycle!;
+            active.Battle.Scope.RefreshRegistrations();
+            if (!Stopping && active.OpenStep is null)
+            {
+                var snapshot = active.Battle.GetSnapshot();
+                var request = new BattleSnapshotRequest(battleId, receipts.Player1Id, receipts.Player2Id, snapshot);
+                if (persistProgress is not null)
+                {
+                    active.Open(snapshot.Step);
+                    BeginPublication(new PendingPublication(request));
+                    return;
+                }
+                PublishRequest(request);
+                active.Open(snapshot.Step);
+                running = false;
+                ScheduleReady();
+                return;
+            }
+
+            advance = !Stopping && active.RemainingTicks > 0;
+            close = active.BothReplied;
+            packets = mailbox.Select(packet => packet.Orders).ToArray();
+            mailbox.Clear();
+        }
+
+        active.Execute(packets, advance);
+        lock (gate)
+        {
+            completedStep = active.Battle.Step;
+            active.FinishQuantum(advance, close);
+            if (close)
+                openRequest = null;
+            if (active.Battle.Status != BattleStatus.InProgress)
+                StopAccepting(BattleEndReason.Natural);
+            else if (!Stopping && !active.IsReady)
+                StartWait();
+            running = false;
+            ScheduleReady();
         }
     }
 

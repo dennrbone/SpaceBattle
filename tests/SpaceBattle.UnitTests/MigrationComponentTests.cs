@@ -721,6 +721,95 @@ public sealed class MigrationComponentTests
     }
 
     [Fact]
+    public async Task VersionedScopeRejectsAnIncompatibleTargetAndRestoresCustomRulesBeforeHandoff()
+    {
+        const string collision = "Collisions.Ship.Versioned";
+        const string velocity = "IMovingObject.Velocity";
+        var sourceParent = new BattleScopeParent();
+        var targetParent = new BattleScopeParent();
+        var targetCollided = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stageEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStage = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delayStage = false;
+        sourceParent.Update(Collision("north", () => { }), Velocity("north", new(0, 2)));
+        var newerCollision = Collision("east", () => throw new InvalidOperationException("Unexpected collision version."));
+        var newerVelocity = Velocity("east", new(2, 0));
+        targetParent.Update(newerCollision, newerVelocity);
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var target = await Node.StartAsync(nodeId: 1, scopeParent: targetParent, intercept: async (context, next) =>
+        {
+            if (Volatile.Read(ref delayStage) && Equals(context.Request.RouteValues["operation"], "stage"))
+            {
+                stageEntered.TrySetResult();
+                await releaseStage.Task.WaitAsync(timeout.Token);
+            }
+            await next(context);
+        });
+        await using var source = await Node.StartAsync(target.Client.BaseAddress!.AbsoluteUri, scopeParent: sourceParent);
+        var config = new BattleConfig
+        {
+            RuleConfigs = new Dictionary<string, string> { ["Collisions.Ship"] = """["Collisions.Ship.Versioned"]""" },
+            InitialShips = [new(10, 1, new(3, 3), 0, 0), new(20, 2, new(3, 3), 0, 0)]
+        };
+        await source.Service.CreateAsync(1, new(1, 2, config), 2, null);
+        var before = await WaitAtTenAsync(source.Service);
+        await AssertRejectedAsync();
+        targetParent.Update(Collision("north", () => targetCollided.TrySetResult()));
+        await AssertRejectedAsync();
+        targetParent.Update(Velocity("north", new(0, 2)));
+        targetParent.Update(newerCollision, newerVelocity);
+
+        Volatile.Write(ref delayStage, true);
+        var transfer = source.Service.MoveAsync(1, new(1, Guid.NewGuid()));
+        try
+        {
+            await stageEntered.Task.WaitAsync(timeout.Token);
+            sourceParent.Update(Velocity("west", new(-2, 0)));
+        }
+        finally
+        {
+            releaseStage.TrySetResult();
+        }
+        Assert.Equal(TransferPhase.Committed, (await transfer.WaitAsync(timeout.Token)).Phase);
+        Assert.False(source.Scheduler.Receiver.IsParticipant(1, 1));
+        Assert.True(target.Scheduler.Receiver.IsParticipant(1, 1));
+        var restored = await target.Service.CheckpointAsync(1);
+        Assert.Equal(before.Battle.Scope!.Shared, restored.Battle.Scope!.Shared.AsEnumerable());
+        Assert.Equal(before.Battle.Ships, restored.Battle.Ships);
+        Assert.Equal(before.Battle.Step, restored.Battle.Step);
+        foreach (var (player, ship) in new[] { (1, 10), (2, 20) })
+        {
+            var received = await target.Service.ReceiveAsync(1, player, restored.Cycle.OpenStep!.Value, Guid.NewGuid(),
+                [BattleOrder.Move(player, ship)]);
+            Assert.Equal(ReplyReceipt.Accepted, received.Receipt);
+        }
+        var next = await WaitForRequestAsync(target, restored.Battle.Step, timeout.Token);
+        Assert.All(next.Snapshot.Ships, ship =>
+        {
+            Assert.Equal(new Vector2D(3, 5), ship.Position);
+            Assert.Equal(new Vector2D(0, 2), ship.Velocity);
+        });
+        await targetCollided.Task.WaitAsync(timeout.Token);
+
+        async Task AssertRejectedAsync()
+        {
+            var result = await source.Service.MoveAsync(1, new(1, Guid.NewGuid()));
+            Assert.Equal(TransferPhase.Aborted, result.Phase);
+            Assert.True(source.Scheduler.Receiver.IsParticipant(1, 1));
+            Assert.False(target.Scheduler.Receiver.IsParticipant(1, 1));
+        }
+
+        static ScopeRegistration Collision(string version, Action run) => new(collision, version, (scope, _) => new ActionCommand(() =>
+        {
+            Assert.Same(scope, BattleScope.Current);
+            run();
+        }));
+
+        static ScopeRegistration Velocity(string version, Vector2D value) => new(velocity, version, (_, _) => value);
+    }
+
+    [Fact]
     public async Task ManagedEndpointsSupportPinnedTlsAndSeparateManagementCredentials()
     {
         var path = Path.Combine(Path.GetTempPath(), $"spacebattle-component-{Guid.NewGuid():N}");
@@ -867,7 +956,8 @@ public sealed class MigrationComponentTests
         internal static async Task<Node> StartAsync(string peer = "http://127.0.0.1:1",
             string? agentAddress = null, string? directory = null, int nodeId = 0,
             IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies = null,
-            ILoggerProvider? logs = null, Func<HttpContext, RequestDelegate, Task>? intercept = null)
+            ILoggerProvider? logs = null, Func<HttpContext, RequestDelegate, Task>? intercept = null,
+            BattleScopeParent? scopeParent = null)
         {
             var path = directory ?? Path.Combine(Path.GetTempPath(), $"spacebattle-component-{Guid.NewGuid():N}");
             var peerId = 1 - nodeId;
@@ -880,7 +970,7 @@ public sealed class MigrationComponentTests
                 $"--BattleServer:Peers:{peerId}:Token={PeerKey}",
                 "--BattleServer:PeerTimeoutMs=2000", "--BattleServer:ReplyTimeoutMs=3000", "--Logging:LogLevel:Default=Error",
                 $"--Logging:LogLevel:SpaceBattle.Server.BattleMigration={(logs is null ? "Error" : "Debug")}"
-            ], strategies ?? CollisionStrategies);
+            ], strategies ?? CollisionStrategies, scopeParent: scopeParent);
             if (logs is not null)
                 app.Services.GetRequiredService<ILoggerFactory>().AddProvider(logs);
             app.Use(async (HttpContext context, RequestDelegate next) =>

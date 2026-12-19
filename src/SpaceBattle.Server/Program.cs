@@ -9,12 +9,13 @@ public static class Program
     public static Task Main(string[] args) => Build(args).RunAsync();
 
     public static WebApplication Build(string[] args,
-        IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? collisionStrategies = null) =>
-        Build(args, collisionStrategies, null);
+        IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? collisionStrategies = null,
+        BattleScopeParent? scopeParent = null) =>
+        Build(args, collisionStrategies, null, scopeParent);
 
     internal static WebApplication Build(string[] args,
         IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? collisionStrategies,
-        Func<IBattleSnapshotSink, IBattleSnapshotSink>? decorateSnapshots)
+        Func<IBattleSnapshotSink, IBattleSnapshotSink>? decorateSnapshots, BattleScopeParent? scopeParent = null)
     {
         var builder = WebApplication.CreateBuilder(args);
         var settings = builder.Configuration.GetSection("BattleServer");
@@ -53,8 +54,9 @@ public static class Program
 
         var migration = settings["DataDirectory"] is { Length: > 0 } ? new MigrationOptions(settings) : null;
         var sink = decorateSnapshots?.Invoke(snapshots) ?? snapshots;
+        var battleParent = scopeParent ?? new BattleScopeParent();
         builder.Services.AddSingleton(_ => new BattleScheduler(workers, sink, replyTimeout ?? Timeout.InfiniteTimeSpan,
-            TimeProvider.System, incomingCapacity));
+            TimeProvider.System, incomingCapacity, battleParent));
         if (migration is not null)
         {
             builder.Services.AddSingleton(services => new BattleMigration(migration, services.GetRequiredService<BattleScheduler>(),
@@ -84,7 +86,7 @@ public static class Program
                 ]
             };
             if (service is null)
-                scheduler.StartBattle(1, 1, 2, new Battle(initial));
+                scheduler.StartBattle(1, 1, 2, new Battle(battleParent, initial));
             else
             {
                 var demoId = (migration!.Node << MigrationOptions.LocalIdBits) + 1;

@@ -32,17 +32,23 @@ public sealed partial class Battle
     {
     }
 
-    internal Battle(BattleConfig config, Action<BattleScope>? configureScope)
+    public Battle(BattleScopeParent scopeParent, BattleConfig config) : this(config, null, scopeParent)
+    {
+    }
+
+    internal Battle(BattleConfig config, Action<BattleScope>? configureScope, BattleScopeParent? scopeParent = null,
+        BattleScopeState? restoredScope = null, bool restoring = false)
     {
         ArgumentNullException.ThrowIfNull(config);
         this.config = config;
         field = new Battlefield(config.Width, config.Height);
         ValidateConfig(config, field);
         rotation = RotationSettings.FromStep(config.RotationStepRadians);
-        scope = new BattleScope(config, field, configureScope);
+        scope = new BattleScope(config, field, configureScope, scopeParent, restoredScope, restoring);
 
         RegisterOrderHandlers();
         RegisterCollisionHandlers(config);
+        scope.ValidateLocalRegistrations(restoredScope);
         scope.LoadCollisionRule(config);
 
         foreach (var spawn in config.InitialShips)
@@ -57,6 +63,8 @@ public sealed partial class Battle
     public int Step => step;
     public IReadOnlyList<BattleEvent> Events => events;
     public event Action<BattleEvent>? EventRecorded;
+
+    internal BattleScope Scope => scope;
 
     internal void ClaimForScheduling(bool restoring = false)
     {
@@ -79,7 +87,14 @@ public sealed partial class Battle
         return ship;
     }
 
-    public BattleSnapshot GetSnapshot() => new(
+    public BattleSnapshot GetSnapshot()
+    {
+        BattleSnapshot result = null!;
+        new InSeparateScopeCommand(scope, new ActionCommand(() => result = CaptureSnapshot())).Execute();
+        return result;
+    }
+
+    private BattleSnapshot CaptureSnapshot() => new(
         config.Width,
         config.Height,
         step,
@@ -217,7 +232,7 @@ public sealed partial class Battle
         if (battleConfig.CollisionStrategies is not null)
         {
             foreach (var (key, factory) in battleConfig.CollisionStrategies)
-                scope.Register(key, (_, args) => factory((IReadOnlyList<Ship>)args[0]));
+                scope.Register(key, (_, args) => factory((IReadOnlyList<Ship>)args[0]), version: "1");
         }
     }
 
