@@ -129,55 +129,88 @@ public class MovementRulesTests
     }
 
     [Fact]
-    public void ReusesCommandAndAdapterForSameObjectAndRuleWhileReadingLiveState()
+    public void ResolvingGeneratedMoveTwiceCreatesDistinctCommandsForTheSameItem()
     {
-        var scope = new BattleScope(new Battlefield(6, 6), 2);
-        var ship = new Ship(1, new(1, 1), new(1, 0), 5);
-        var adapterCreations = 0;
+        var scope = new BattleScope(new Battlefield(6, 6), null);
+        var ship = new Ship(1, new(1, 1), new(1, 0), 0);
 
-        var defaultFactory = scope.Resolve<IMovingObjectAdapterFactory>("IMovingObject.AdapterFactory");
-        scope.Register("IMovingObject.AdapterFactory", (_, _) =>
-            new CountingMovingObjectAdapterFactory(defaultFactory, () => adapterCreations++));
+        var first = Assert.IsType<Move>(scope.Resolve<ICommand>("Commands.Move", ship.Item));
+        var second = Assert.IsType<Move>(scope.Resolve<ICommand>("Commands.Move", ship.Item));
 
-        var first = scope.Resolve<ICommand>("Movement", ship.Item);
+        Assert.NotSame(first, second);
         first.Execute();
-        Assert.Equal((new Vector2D(2, 1), 3), (ship.Position, ship.Fuel));
-
-        ship.Item.SetValue("Speed", 0d);
-        var stopped = scope.Resolve<ICommand>("Movement", ship.Item);
-        Assert.Same(first, stopped);
-        Assert.Equal(OrderResult.ShipNotMoving, Assert.Throws<ShipNotMovingException>(stopped.Execute).Reason);
-        Assert.Equal((new Vector2D(2, 1), 3), (ship.Position, ship.Fuel));
-
-        ship.Item.SetValue("Direction", Math.PI / 2);
-        ship.Item.SetValue("Speed", 2d);
-        var second = scope.Resolve<ICommand>("Movement", ship.Item);
-        Assert.Same(first, second);
+        Assert.Equal(new Vector2D(2, 1), ship.Position);
         second.Execute();
-        Assert.Equal((new Vector2D(2, 3), 1), (ship.Position, ship.Fuel));
+        Assert.Equal(new Vector2D(3, 1), ship.Position);
+    }
 
-        var third = scope.Resolve<ICommand>("Movement", ship.Item);
-        Assert.Same(first, third);
-        Assert.Throws<InsufficientFuelException>(third.Execute);
-        Assert.Equal((new Vector2D(2, 3), 1), (ship.Position, ship.Fuel));
-        Assert.Equal(1, adapterCreations);
-
-        var otherShip = new Ship(2, new(0, 0), new(1, 0), 4);
-        var otherShipCommand = scope.Resolve<ICommand>("Movement", otherShip.Item);
-        Assert.NotSame(first, otherShipCommand);
-        Assert.Equal(2, adapterCreations);
-
-        scope.Register("Advance.config", (_, _) => new[] { "Commands.Move" });
-        var advanceCommand = scope.Resolve<ICommand>("MacroCommand", ship.Item, "Advance");
-        Assert.NotSame(first, advanceCommand);
-        advanceCommand.Execute();
-        Assert.Equal((new Vector2D(2, 5), 1), (ship.Position, ship.Fuel));
-
+    [Fact]
+    public void ReusesTheRegisteredMoveFactoryWithinItsBattleScope()
+    {
+        var scope = new BattleScope(new Battlefield(6, 6), null);
         var otherScope = new BattleScope(new Battlefield(6, 6), null);
-        var otherBattleCommand = otherScope.Resolve<ICommand>("Movement", ship.Item);
-        Assert.NotSame(first, otherBattleCommand);
-        Assert.Throws<OutsideBattlefieldException>(otherBattleCommand.Execute);
-        Assert.Equal((new Vector2D(2, 5), 1), (ship.Position, ship.Fuel));
+        var ship = new Ship(1, new(1, 1), new(1, 0), 0);
+        var created = new List<ICommand>();
+        BattleScope.Factory factory = (active, args) =>
+        {
+            Assert.Same(scope, active);
+            Assert.Same(ship.Item, args[0]);
+            var adapterFactory = active.Resolve<IMovingObjectAdapterFactory>("IMovingObject.AdapterFactory");
+            var command = new Move(adapterFactory.Create((IGameItem)args[0]));
+            created.Add(command);
+            return command;
+        };
+        scope.Register("Commands.Move", factory);
+
+        var first = scope.Resolve<ICommand>("Commands.Move", ship.Item);
+        var second = scope.Resolve<ICommand>("Commands.Move", ship.Item);
+        var other = otherScope.Resolve<ICommand>("Commands.Move", ship.Item);
+
+        Assert.Collection(created, command => Assert.Same(first, command), command => Assert.Same(second, command));
+        Assert.NotSame(first, second);
+        Assert.DoesNotContain(other, created);
+    }
+
+    [Fact]
+    public void ResolvingMovementCreatesAMacroAndAllItsOperationsInJsonOrder()
+    {
+        const string json = """["Commands.CheckFuel", "Commands.Move", "Commands.BurnFuel"]""";
+        string[] expectedOrder = ["Commands.CheckFuel", "Commands.Move", "Commands.BurnFuel"];
+        var scope = new BattleScope(new Battlefield(6, 6), 2, json);
+        var ship = new Ship(1, new(1, 1), new(1, 0), 5);
+        var created = new List<(string Key, IGameItem Target, ICommand Command)>();
+        var executed = new List<ICommand>();
+
+        foreach (var key in expectedOrder)
+        {
+            scope.Register(key, (_, args) =>
+            {
+                var index = created.Count;
+                var command = new ActionCommand(() => executed.Add(created[index].Command));
+                created.Add((key, (IGameItem)args[0], command));
+                return command;
+            });
+        }
+
+        var first = Assert.IsType<MacroCommand>(scope.Resolve<ICommand>("Movement", ship.Item));
+        var second = Assert.IsType<MacroCommand>(scope.Resolve<ICommand>("Movement", ship.Item));
+
+        Assert.NotSame(first, second);
+        Assert.Equal(expectedOrder.Concat(expectedOrder), created.Select(operation => operation.Key));
+        var firstTarget = created[0].Target;
+        var secondTarget = created[3].Target;
+        Assert.NotSame(ship.Item, firstTarget);
+        Assert.NotSame(ship.Item, secondTarget);
+        Assert.NotSame(firstTarget, secondTarget);
+        Assert.All(created.Take(3), operation => Assert.Same(firstTarget, operation.Target));
+        Assert.All(created.Skip(3), operation => Assert.Same(secondTarget, operation.Target));
+        Assert.Equal(6, created.Select(operation => operation.Command).Distinct().Count());
+        Assert.Empty(executed);
+
+        first.Execute();
+        second.Execute();
+
+        Assert.Equal(created.Select(operation => operation.Command), executed);
     }
 
     [Fact]
@@ -206,6 +239,9 @@ public class MovementRulesTests
         Assert.Equal((secondOrder, OrderResult.Executed), fueledBattle.ProcessNextOrder());
         Assert.Equal((new Vector2D(4, 3), 0), (secondShip.Position, secondShip.Fuel));
 
+        Assert.Equal((firstOrder, OrderResult.Executed), freeBattle.ProcessNextOrder());
+        Assert.Equal((new Vector2D(1, 0), 0), (freeShip.Position, freeShip.Fuel));
+
         firstShip.Item.SetValue("Direction", Math.PI / 2);
         firstShip.Item.SetValue("Speed", 2d);
         Assert.Equal((firstOrder, OrderResult.Executed), fueledBattle.ProcessNextOrder());
@@ -215,18 +251,9 @@ public class MovementRulesTests
         Assert.Equal((new Vector2D(1, 2), 1), (firstShip.Position, firstShip.Fuel));
 
         Assert.Equal((firstOrder, OrderResult.Executed), freeBattle.ProcessNextOrder());
-        Assert.Equal((firstOrder, OrderResult.Executed), freeBattle.ProcessNextOrder());
         Assert.Equal((new Vector2D(2, 0), 0), (freeShip.Position, freeShip.Fuel));
-    }
-
-    private sealed class CountingMovingObjectAdapterFactory(IMovingObjectAdapterFactory inner, Action onCreate)
-        : IMovingObjectAdapterFactory
-    {
-        public IMovingObject Create(IGameItem item)
-        {
-            onCreate();
-            return inner.Create(item);
-        }
+        Assert.Null(fueledBattle.ProcessNextOrder());
+        Assert.Null(freeBattle.ProcessNextOrder());
     }
 
     [Theory]
