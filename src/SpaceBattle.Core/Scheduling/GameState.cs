@@ -25,7 +25,8 @@ public sealed record GameState(int Version, int BattleId, int Player1Id, int Pla
     public void Validate(IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies = null) =>
         Restore(strategies);
 
-    internal Battle Restore(IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies)
+    internal Battle Restore(IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies,
+        Action<BattleScope>? configureScope = null)
     {
         Require(Version == CurrentVersion, "Unsupported snapshot version.");
         Require(BattleId > 0 && Player1Id != Player2Id && PacketCapacity > 0, "Invalid battle identity or capacity.");
@@ -43,7 +44,7 @@ public sealed record GameState(int Version, int BattleId, int Player1Id, int Pla
         Require(CompletedStep >= 0 && CompletedStep <= Battle!.Step &&
             (EndReason == BattleEndReason.Faulted || CompletedStep == Battle.Step), "Invalid completed step.");
 
-        var restored = global::SpaceBattle.Core.Battle.Restore(Battle!, strategies);
+        var restored = global::SpaceBattle.Core.Battle.Restore(Battle!, strategies, configureScope);
         Require(Cycle!.PublishedSteps is not null && Cycle.RepliedPlayers is not null &&
             Cycle.PublishedSteps.SequenceEqual(Cycle.PublishedSteps.Distinct().Order()) &&
             Cycle.PublishedSteps.All(value => value >= 0 && value <= restored.Step) &&

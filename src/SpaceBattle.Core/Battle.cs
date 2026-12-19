@@ -28,13 +28,18 @@ public sealed partial class Battle
     }
 
     public Battle(BattleConfig config)
+        : this(config, null)
+    {
+    }
+
+    internal Battle(BattleConfig config, Action<BattleScope>? configureScope)
     {
         ArgumentNullException.ThrowIfNull(config);
         this.config = config;
         field = new Battlefield(config.Width, config.Height);
         ValidateConfig(config, field);
         rotation = RotationSettings.FromStep(config.RotationStepRadians);
-        scope = new BattleScope(config, field);
+        scope = new BattleScope(config, field, configureScope);
 
         RegisterOrderHandlers();
         RegisterCollisionHandlers(config);
@@ -69,7 +74,7 @@ public sealed partial class Battle
         if (!field.Contains(position.X, position.Y))
             throw new ArgumentOutOfRangeException(nameof(position));
 
-        var ship = new Ship(shipId, playerId, position, Math.Atan2(velocity.Y, velocity.X), double.Hypot(velocity.X, velocity.Y), fuel);
+        var ship = new Ship(scope, shipId, playerId, position, velocity, fuel);
         ships.Add(shipId, ship);
         return ship;
     }
@@ -168,7 +173,7 @@ public sealed partial class Battle
             active.Resolve<ICommand>("Fire", ship.Item).Execute();
             var armed = active.Resolve<IArmedObjectAdapterFactory>("IArmedObject.AdapterFactory").Create(ship.Item);
             var pending = armed.PendingRocket;
-            var rocket = new Rocket(nextObjectId++, pending.OwnerPlayerId, pending.Position, pending.Direction, config.RocketSpeed);
+            var rocket = new Rocket(active, nextObjectId++, pending.OwnerPlayerId, pending.Position, pending.Direction, config.RocketSpeed);
             rockets.Add(rocket);
             RecordEvent(new BattleEvent(BattleEventKind.RocketFired, ship.PlayerId, ship.Id, ObjectId: rocket.Id, Position: rocket.Position));
         }));
@@ -224,7 +229,7 @@ public sealed partial class Battle
         var speed = spawn.Speed ?? config.ShipSpeed;
         ArgumentOutOfRangeException.ThrowIfNegative(speed, nameof(spawn));
 
-        var ship = new Ship(spawn.ShipId, spawn.PlayerId, spawn.Position, spawn.Direction, speed, spawn.Fuel, spawn.Rockets, spawn.IsTanker);
+        var ship = new Ship(scope, spawn.ShipId, spawn.PlayerId, spawn.Position, spawn.Direction, speed, spawn.Fuel, spawn.Rockets, spawn.IsTanker);
         ships.Add(spawn.ShipId, ship);
         return ship;
     }
@@ -258,7 +263,7 @@ public sealed partial class Battle
 
         var spawn = config.MeteoriteSpawns[meteoriteSpawnIndex % config.MeteoriteSpawns.Count];
         meteoriteSpawnIndex++;
-        var meteorite = new Meteorite(nextObjectId++, spawn.Position, spawn.Direction, config.MeteoriteSpeed);
+        var meteorite = new Meteorite(scope, nextObjectId++, spawn.Position, spawn.Direction, config.MeteoriteSpeed);
         meteorites.Add(meteorite);
         RecordEvent(new BattleEvent(BattleEventKind.MeteoriteSpawned, ObjectId: meteorite.Id, Position: meteorite.Position));
         HitShipsWithMeteorite(meteorite.Id, meteorite.Position);

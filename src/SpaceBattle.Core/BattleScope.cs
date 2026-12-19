@@ -19,15 +19,17 @@ internal sealed class BattleScope
     {
     }
 
-    public BattleScope(BattleConfig config, Battlefield field)
+    public BattleScope(BattleConfig config, Battlefield field, Action<BattleScope>? configure = null)
     {
         parent = shared;
-        var fuelCost = config.MovementFuelCost.GetValueOrDefault();
-        ArgumentOutOfRangeException.ThrowIfNegative(fuelCost, "movementFuelCost");
-
         Register("Battlefield", (_, _) => field);
-        Register("MovementFuelCost", (_, _) => new MovementFuelCost(fuelCost));
-        Register("RocketAmmoCost", (_, _) => new RocketAmmoCost(config.RocketAmmoCost.GetValueOrDefault()));
+        if (config.MovementFuelCost is int fuelCost)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(fuelCost, "movementFuelCost");
+            Register(nameof(MovementFuelCost), (_, _) => new MovementFuelCost(fuelCost));
+        }
+        if (config.RocketAmmoCost is int ammoCost)
+            Register(nameof(RocketAmmoCost), (_, _) => new RocketAmmoCost(ammoCost));
         Register("FuelTransferLimit", (_, _) => new FuelTransferLimit(config.MaxFuelTransfer));
         Register("RotationSettings", (_, _) => RotationSettings.FromStep(config.RotationStepRadians));
         Register("IMovingObject.Position.Set", (_, args) => new ActionCommand(() =>
@@ -50,11 +52,12 @@ internal sealed class BattleScope
         var rotateCcwJson = GetRuleJson(config, "RotateCounterClockwise") ?? """["Commands.RotateCounterClockwise"]""";
         var straightMoveJson = GetRuleJson(config, "StraightMove") ?? """["Commands.Move"]""";
 
-        var movementOperations = LoadRuleOperations("Movement", movementJson, "Commands.", "Commands.Move", config.MovementFuelCost, config.RocketAmmoCost);
-        var fireOperations = LoadRuleOperations("Fire", fireJson, "Commands.", "Commands.FireRocket", config.MovementFuelCost, config.RocketAmmoCost);
-        var rotateCwOperations = LoadRuleOperations("RotateClockwise", rotateCwJson, "Commands.", "Commands.RotateClockwise", config.MovementFuelCost, config.RocketAmmoCost);
-        var rotateCcwOperations = LoadRuleOperations("RotateCounterClockwise", rotateCcwJson, "Commands.", "Commands.RotateCounterClockwise", config.MovementFuelCost, config.RocketAmmoCost);
-        var straightMoveOperations = LoadRuleOperations("StraightMove", straightMoveJson, "Commands.", "Commands.Move", config.MovementFuelCost, config.RocketAmmoCost);
+        configure?.Invoke(this);
+        var movementOperations = LoadRuleOperations("Movement", movementJson, "Commands.", "Commands.Move", requireCompatibility: true);
+        var fireOperations = LoadRuleOperations("Fire", fireJson, "Commands.", "Commands.FireRocket");
+        var rotateCwOperations = LoadRuleOperations("RotateClockwise", rotateCwJson, "Commands.", "Commands.RotateClockwise");
+        var rotateCcwOperations = LoadRuleOperations("RotateCounterClockwise", rotateCcwJson, "Commands.", "Commands.RotateCounterClockwise");
+        var straightMoveOperations = LoadRuleOperations("StraightMove", straightMoveJson, "Commands.", "Commands.Move");
 
         Register("Movement.config", (_, _) => movementOperations);
         Register("Fire.config", (_, _) => fireOperations);
@@ -81,6 +84,14 @@ internal sealed class BattleScope
     internal void Register(string key, Factory factory) =>
         Resolve<ICommand>("Ioc.Register", key, factory).Execute();
 
+    internal void RegisterCommand(string key, Factory factory, string[] compatibleRules, string[] dependencies)
+    {
+        Register(key, factory);
+        foreach (var rule in compatibleRules)
+            Register($"RuleOperations.{rule}.{key}", (_, _) => true);
+        Register($"CommandDependencies.{key}", (_, _) => dependencies);
+    }
+
     internal void LoadCollisionRule(BattleConfig config)
     {
         var defaultKey = config.ShipCollisionRuleKey
@@ -89,7 +100,7 @@ internal sealed class BattleScope
                 : "Collisions.Ship.Destroy");
         var collisionJson = GetRuleJson(config, "Collisions.Ship")
             ?? JsonSerializer.Serialize(new[] { defaultKey });
-        var operations = LoadRuleOperations("Collisions.Ship", collisionJson, "Collisions.Ship.", null, config.MovementFuelCost, config.RocketAmmoCost);
+        var operations = LoadRuleOperations("Collisions.Ship", collisionJson, "Collisions.Ship.", null);
         Register("Collisions.Ship.config", (_, _) => operations);
         Register("Collisions.Ship", (active, args) => new ActionCommand(() =>
         {
@@ -149,8 +160,7 @@ internal sealed class BattleScope
         string json,
         string requiredPrefix,
         string? requiredCommand,
-        int? fuelCost,
-        int? ammoCost)
+        bool requireCompatibility = false)
     {
         string[] operations;
         try
@@ -167,7 +177,7 @@ internal sealed class BattleScope
             if (key is null || !key.StartsWith(requiredPrefix, StringComparison.Ordinal) || !IsRegistered(key))
                 throw new FormatException($"{ruleName} contains unknown operation '{key ?? "null"}'.");
 
-            if (ruleName == "Movement" && key is not ("Commands.Move" or "Commands.CheckFuel" or "Commands.BurnFuel"))
+            if (requireCompatibility && !IsRegistered($"RuleOperations.{ruleName}.{key}"))
                 throw new FormatException($"{ruleName} does not allow operation '{key}'.");
         }
 
@@ -181,11 +191,18 @@ internal sealed class BattleScope
             throw new FormatException($"{ruleName} must contain at least one operation.");
         }
 
-        if (fuelCost is null && operations.Any(key => key is "Commands.CheckFuel" or "Commands.BurnFuel"))
-            throw new FormatException($"{ruleName} requires a fuel cost when using fuel operations.");
+        foreach (var key in operations)
+        {
+            var dependenciesKey = $"CommandDependencies.{key}";
+            if (!IsRegistered(dependenciesKey))
+                continue;
 
-        if (ammoCost is null && operations.Any(key => key == "Commands.ConsumeRocket"))
-            throw new FormatException($"{ruleName} requires a rocket ammo cost when using ammo operations.");
+            foreach (var dependency in Resolve<string[]>(dependenciesKey))
+            {
+                if (!IsRegistered(dependency))
+                    throw new FormatException($"{ruleName} operation '{key}' requires dependency '{dependency}'.");
+            }
+        }
 
         return operations;
     }

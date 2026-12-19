@@ -9,8 +9,11 @@ public enum BattleStatus
 
 public sealed class Rocket
 {
-    internal Rocket(int id, int ownerPlayerId, Vector2D position, double direction, double speed)
+    private readonly BattleScope scope;
+
+    internal Rocket(BattleScope scope, int id, int ownerPlayerId, Vector2D position, double direction, double speed)
     {
+        this.scope = scope;
         Id = id;
         OwnerPlayerId = ownerPlayerId;
         Item.SetValue("Position", position);
@@ -23,15 +26,18 @@ public sealed class Rocket
     internal IGameItem Item { get; } = new GameItem();
     public Vector2D Position => (Vector2D)Item.GetValue("Position");
     public double Direction => (double)Item.GetValue("Direction");
-    public Vector2D Velocity => VelocityStrategy.Calculate(Item);
+    public Vector2D Velocity => scope.Resolve<Vector2D>("IMovingObject.Velocity", Item);
 
     internal ProjectileSnapshot ToSnapshot() => new(Id, OwnerPlayerId, Position, Direction, Velocity);
 }
 
 public sealed class Meteorite
 {
-    internal Meteorite(int id, Vector2D position, double direction, double speed)
+    private readonly BattleScope scope;
+
+    internal Meteorite(BattleScope scope, int id, Vector2D position, double direction, double speed)
     {
+        this.scope = scope;
         Id = id;
         Item.SetValue("Position", position);
         Item.SetValue("Direction", direction);
@@ -42,7 +48,7 @@ public sealed class Meteorite
     internal IGameItem Item { get; } = new GameItem();
     public Vector2D Position => (Vector2D)Item.GetValue("Position");
     public double Direction => (double)Item.GetValue("Direction");
-    public Vector2D Velocity => VelocityStrategy.Calculate(Item);
+    public Vector2D Velocity => scope.Resolve<Vector2D>("IMovingObject.Velocity", Item);
 
     internal MeteoriteSnapshot ToSnapshot() => new(Id, Position, Direction, Velocity);
 }
