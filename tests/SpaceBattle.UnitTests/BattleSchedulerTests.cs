@@ -49,7 +49,8 @@ public sealed partial class BattleSchedulerTests
         await sink.Next(2); // same worker has left A's tenth quantum and is serving another battle
         Assert.Equal(110, battle.Step);
         Assert.False(sink.HasSnapshot(1));
-        Assert.Equal(ReplyReceipt.Accepted, scheduler.Receiver.Receive(1, 1, 100, firstId, []));
+        Assert.Equal(ReplyReceipt.Accepted, scheduler.Receiver.Receive(1, 1, 100, firstId, [BattleOrder.Fire(1, 10)]));
+        Assert.Equal(ReplyReceipt.MessageIdConflict, scheduler.Receiver.Receive(1, 1, 100, firstId, [BattleOrder.Move(1, 10)]));
         Assert.Equal(ReplyReceipt.AlreadyReplied, Send(scheduler, 1, 1, 100));
         Assert.Equal(ReplyReceipt.Accepted, Send(scheduler, 1, 2, 100, BattleOrder.Move(2, 20)));
         var resumed = (await sink.Next(1)).Snapshot;
@@ -60,7 +61,8 @@ public sealed partial class BattleSchedulerTests
         Assert.Equal(new Vector2D(299, 300), resumed.Ships[1].Position);
         Assert.Equal(ReplyReceipt.ClosedGeneration, Send(scheduler, 1, 2, 100));
         Assert.Equal(ReplyReceipt.UnknownGeneration, Send(scheduler, 1, 2, 101));
-        Assert.Equal(ReplyReceipt.Accepted, scheduler.Receiver.Receive(1, 1, 100, firstId, []));
+        Assert.Equal(ReplyReceipt.Accepted, scheduler.Receiver.Receive(1, 1, 100, firstId, [BattleOrder.Fire(1, 10)]));
+        Assert.Equal(ReplyReceipt.MessageIdConflict, scheduler.Receiver.Receive(1, 1, 110, firstId, [BattleOrder.Fire(1, 10)]));
         await game.StopAsync().WaitAsync(Timeout);
     }
 
@@ -123,6 +125,8 @@ public sealed partial class BattleSchedulerTests
             var attempts = new[] { Replay(), Replay() };
             start.SetResult();
             Assert.All(await Task.WhenAll(attempts).WaitAsync(Timeout), result => Assert.Equal(ReplyReceipt.Accepted, result));
+            Assert.Equal(ReplyReceipt.MessageIdConflict, scheduler.Receiver.Receive(1, alice.Player, 0, sameId,
+                [BattleOrder.Move(1, 20), BattleOrder.Move(1, 10)]));
             Assert.Equal(ReplyReceipt.AlreadyReplied, Send(scheduler, 1, alice.Player, 0));
             Assert.Equal(ReplyReceipt.Accepted, scheduler.Receiver.Receive(1, bob.Player, 0, sameId, []));
         }
@@ -234,6 +238,77 @@ public sealed partial class BattleSchedulerTests
     }
 
     [Fact]
+    public async Task BlockingCommandDoesNotDelayCommandsOnAnotherWorker()
+    {
+        var sink = new SnapshotSink();
+        using var scheduler = new BattleScheduler(2, sink);
+        var command = new Checkpoint();
+        var slow = new Battle(new BattleConfig
+        {
+            ShipCollisionRuleKey = "Collisions.Ship.Blocking",
+            CollisionStrategies = new Dictionary<string, Func<IReadOnlyList<Ship>, ICommand>>
+            {
+                ["Collisions.Ship.Blocking"] = _ => new ActionCommand(command.Hold)
+            },
+            InitialShips = [new(10, 1, new(1, 1), 0, Fuel: 3), new(20, 2, new(1, 1), Math.PI, Fuel: 3)]
+        });
+        var blocked = scheduler.StartBattle(1, 1, 2, slow, workerIndex: 0);
+        try
+        {
+            await command.Entered;
+            var fast = scheduler.StartBattle(2, 1, 2, CreateBattle(), workerIndex: 1);
+            Assert.Equal(0, (await sink.Next(2)).Snapshot.Step);
+            Assert.Equal(ReplyReceipt.Accepted, Send(scheduler, 2, 1, 0, BattleOrder.Move(1, 10)));
+            Assert.Equal(ReplyReceipt.Accepted, Send(scheduler, 2, 2, 0));
+            Assert.Equal(new Vector2D(2, 1), (await sink.Next(2)).Snapshot.Ships[0].Position);
+            Assert.Equal(1, slow.Step);
+            await fast.StopAsync().WaitAsync(Timeout);
+            Assert.False(blocked.StopAsync().IsCompleted);
+            Assert.Equal(0, scheduler.GetWorkerLoads()[0].WaitingBattles);
+        }
+        finally
+        {
+            command.Release();
+            await blocked.StopAsync().WaitAsync(Timeout);
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentConflictingPacketsCommitOnlyOneBody()
+    {
+        var sink = new SnapshotSink();
+        using var scheduler = new BattleScheduler(1, sink);
+        var battle = CreateBattle();
+        var game = scheduler.StartBattle(1, 1, 2, battle);
+        var step = (await sink.Next(1)).Snapshot.Step;
+        var id = Guid.NewGuid();
+        BattleOrder[] move = [BattleOrder.Move(1, 10)];
+        BattleOrder[] fire = [BattleOrder.Fire(1, 10)];
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Task<ReplyReceipt> Compete(BattleOrder[] orders) => Task.Run(async () =>
+        {
+            await start.Task;
+            return scheduler.Receiver.Receive(1, 1, step, id, orders);
+        });
+
+        var moveReply = Compete(move);
+        var fireReply = Compete(fire);
+        start.SetResult();
+        var outcomes = await Task.WhenAll(moveReply, fireReply).WaitAsync(Timeout);
+        Assert.Single(outcomes, receipt => receipt == ReplyReceipt.Accepted);
+        Assert.Single(outcomes, receipt => receipt == ReplyReceipt.MessageIdConflict);
+        var moved = outcomes[0] == ReplyReceipt.Accepted;
+        Assert.Equal(ReplyReceipt.Accepted, scheduler.Receiver.Receive(1, 1, step, id, moved ? move : fire));
+        Assert.Equal(ReplyReceipt.Accepted, Send(scheduler, 1, 2, step));
+        var snapshot = (await sink.Next(1)).Snapshot;
+        Assert.Equal(moved ? new Vector2D(2, 1) : new Vector2D(1, 1), snapshot.Ships[0].Position);
+        Assert.Equal(moved ? 2 : 1, snapshot.Ships[0].Rockets);
+        await game.StopAsync().WaitAsync(Timeout);
+        Assert.Single(battle.Events, e => e.Kind == BattleEventKind.OrderReceived);
+    }
+
+    [Fact]
     public async Task TransferBuffersPacketsAtTheBoundaryAndRetryDoesNotConsumeAnId()
     {
         var sink = new SnapshotSink();
@@ -259,7 +334,8 @@ public sealed partial class BattleSchedulerTests
             Assert.False(await game.MoveToAsync(1).WaitAsync(Timeout));
             Assert.False(transfer.IsCompleted);
             Assert.Equal(ReplyReceipt.Accepted, scheduler.Receiver.Receive(1, 1, 100, first, [BattleOrder.Fire(1, 10)]));
-            Assert.Equal(ReplyReceipt.Accepted, scheduler.Receiver.Receive(1, 1, 100, first, [BattleOrder.Move(1, 10)]));
+            Assert.Equal(ReplyReceipt.Accepted, scheduler.Receiver.Receive(1, 1, 100, first, [BattleOrder.Fire(1, 10)]));
+            Assert.Equal(ReplyReceipt.MessageIdConflict, scheduler.Receiver.Receive(1, 1, 100, first, [BattleOrder.Move(1, 10)]));
             Assert.Equal(ReplyReceipt.RetryLater, scheduler.Receiver.Receive(1, 2, 100, second, [BattleOrder.Move(2, 20)]));
             Assert.Equal(ReplyReceipt.NotPublished, Send(scheduler, 1, 2, 101));
             var independent = scheduler.StartBattle(2, 1, 2, CreateBattle(), workerIndex: 1);
@@ -507,7 +583,8 @@ public sealed partial class BattleSchedulerTests
         Assert.Equal((1, BattleStatus.Draw), (final.Step, final.Status));
         Assert.False(sink.HasSnapshot(1));
         Assert.Equal(ReplyReceipt.BattleClosed, Send(scheduler, 1, 2, 0));
-        Assert.Equal(ReplyReceipt.Accepted, scheduler.Receiver.Receive(1, 1, 0, id, []));
+        Assert.Equal(ReplyReceipt.Accepted, scheduler.Receiver.Receive(1, 1, 0, id, [BattleOrder.Move(1, 10)]));
+        Assert.Equal(ReplyReceipt.MessageIdConflict, scheduler.Receiver.Receive(1, 1, 0, id, []));
         Assert.Equal(OrderResult.BattleFinished, Assert.Single(battle.Events, e => e.Kind == BattleEventKind.OrderRejected).RejectionReason);
         Assert.Same(final, await game.StopAsync().WaitAsync(Timeout));
         Assert.False(await game.MoveToAsync(1).WaitAsync(Timeout));

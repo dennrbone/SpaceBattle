@@ -14,7 +14,8 @@ public enum ReplyReceipt
     UnknownGeneration,
     NotPublished,
     AlreadyReplied,
-    TooManyOrders
+    TooManyOrders,
+    MessageIdConflict
 }
 
 public sealed class Receiver
@@ -38,7 +39,7 @@ public sealed class Receiver
         if (games.TryGetValue(battleId, out var game))
             return game.Receive(playerId, replyToStep, messageId, orders);
         if (closed.TryGetValue(battleId, out var receipts))
-            return receipts.Check(playerId, messageId) ?? ReplyReceipt.BattleClosed;
+            return receipts.Check(playerId, replyToStep, messageId, orders) ?? ReplyReceipt.BattleClosed;
         return ReplyReceipt.UnknownBattle;
     }
 }
@@ -46,17 +47,25 @@ public sealed class Receiver
 // Mutable only under the live proxy's gate; read-only once published to Receiver's closed routes.
 internal sealed class BattleReceipts(int player1Id, int player2Id)
 {
-    private readonly HashSet<(int PlayerId, Guid MessageId)> accepted = [];
+    private readonly Dictionary<(int PlayerId, Guid MessageId), AcceptedReply> accepted = new();
 
     public int Player1Id { get; } = player1Id;
     public int Player2Id { get; } = player2Id;
 
-    public ReplyReceipt? Check(int playerId, Guid messageId)
+    public ReplyReceipt? Check(int playerId, int replyToStep, Guid messageId, IReadOnlyList<BattleOrder> orders)
     {
         if (playerId != Player1Id && playerId != Player2Id)
             return ReplyReceipt.NotParticipant;
-        return accepted.Contains((playerId, messageId)) ? ReplyReceipt.Accepted : null;
+        if (!accepted.TryGetValue((playerId, messageId), out var reply))
+            return null;
+
+        return reply.Step == replyToStep && reply.Orders.SequenceEqual(orders)
+            ? ReplyReceipt.Accepted
+            : ReplyReceipt.MessageIdConflict;
     }
 
-    public void Accept(int playerId, Guid messageId) => accepted.Add((playerId, messageId));
+    public void Accept(int playerId, int replyToStep, Guid messageId, BattleOrder[] orders) =>
+        accepted.Add((playerId, messageId), new AcceptedReply(replyToStep, orders));
+
+    private readonly record struct AcceptedReply(int Step, BattleOrder[] Orders);
 }

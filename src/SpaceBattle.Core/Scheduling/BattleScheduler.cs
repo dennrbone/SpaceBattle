@@ -16,7 +16,7 @@ public sealed class BattleScheduler : IDisposable
     private bool disposed;
 
     public BattleScheduler(int workerCount, IBattleSnapshotSink snapshots, int pendingPacketCapacity = 2)
-        : this(workerCount, snapshots, TimeSpan.FromMinutes(1), TimeProvider.System, pendingPacketCapacity)
+        : this(workerCount, snapshots, Timeout.InfiniteTimeSpan, TimeProvider.System, pendingPacketCapacity)
     {
     }
 
@@ -27,8 +27,11 @@ public sealed class BattleScheduler : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pendingPacketCapacity);
         ArgumentNullException.ThrowIfNull(snapshots);
         ArgumentNullException.ThrowIfNull(timeProvider);
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(replyTimeout, TimeSpan.Zero);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(replyTimeout, TimeSpan.FromMilliseconds(uint.MaxValue - 1));
+        if (replyTimeout != Timeout.InfiniteTimeSpan)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(replyTimeout, TimeSpan.Zero);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(replyTimeout, TimeSpan.FromMilliseconds(uint.MaxValue - 1));
+        }
         this.pendingPacketCapacity = pendingPacketCapacity;
         Receiver = new Receiver(games, closed);
         router = new BattleDispatchThread("Battle router", game => game.Route());

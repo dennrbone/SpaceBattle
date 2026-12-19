@@ -67,7 +67,7 @@ public sealed class GameProxy
     {
         lock (gate)
         {
-            if (receipts.Check(playerId, messageId) is { } known)
+            if (receipts.Check(playerId, replyToStep, messageId, orders) is { } known)
                 return known;
             if (waitingTimer is not null && ReplyTimeRemaining() <= TimeSpan.Zero)
                 BeginStop(BattleEndReason.ReplyTimeout);
@@ -96,7 +96,7 @@ public sealed class GameProxy
             }
 
             incoming.Enqueue(packet);
-            receipts.Accept(playerId, messageId);
+            receipts.Accept(playerId, replyToStep, messageId, packet);
             active.RecordReply(playerId);
             if (active.BothReplied)
                 CancelWait();
@@ -148,7 +148,7 @@ public sealed class GameProxy
     internal (BattleDispatchThread? Owner, bool Ready, bool Waiting) ReadLoad()
     {
         lock (gate)
-            return (owner, queued, waitingTimer is not null);
+            return (owner, queued, !Stopping && cycle!.IsReady == false);
     }
 
     private Task<bool> BeginTransfer(BattleDispatchThread target)
@@ -297,6 +297,9 @@ public sealed class GameProxy
     private void StartWait()
     {
         var host = services!;
+        if (host.ReplyTimeout == Timeout.InfiniteTimeSpan)
+            return;
+
         waitingSince = host.Clock.GetTimestamp();
         waitingTimer = host.Clock.CreateTimer(static state => ((GameProxy)state!).OnWaitElapsed(), this,
             host.ReplyTimeout, Timeout.InfiniteTimeSpan);

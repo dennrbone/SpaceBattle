@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using System.Text.Json;
 
 namespace SpaceBattle.Core;
@@ -9,7 +8,6 @@ internal sealed class BattleScope
 
     private static readonly BattleScope shared = CreateShared();
     private readonly Dictionary<string, Factory> factories = new(StringComparer.Ordinal);
-    private readonly ConditionalWeakTable<IGameItem, Dictionary<string, ICommand>> ruleCommands = new();
     private readonly BattleScope? parent;
 
     private BattleScope()
@@ -111,18 +109,6 @@ internal sealed class BattleScope
         return parent?.FindFactory(key) ?? throw new KeyNotFoundException($"IoC key '{key}' is not registered.");
     }
 
-    private ICommand GetOrCreateCommand(IGameItem item, string rule, Func<ICommand> create)
-    {
-        var byRule = ruleCommands.GetValue(item, static _ => new Dictionary<string, ICommand>(StringComparer.Ordinal));
-        if (!byRule.TryGetValue(rule, out var command))
-        {
-            command = create();
-            byRule.Add(rule, command);
-        }
-
-        return command;
-    }
-
     private static BattleScope CreateShared()
     {
         var scope = new BattleScope();
@@ -135,12 +121,9 @@ internal sealed class BattleScope
         {
             var item = (IGameItem)args[0];
             var rule = (string)args[1];
-            return active.GetOrCreateCommand(item, rule, () =>
-            {
-                var operations = active.Resolve<string[]>($"{rule}.config");
-                return new MacroCommand(item, buffered =>
-                    operations.Select(key => active.Resolve<ICommand>(key, buffered)).ToArray());
-            });
+            var operations = active.Resolve<string[]>($"{rule}.config");
+            return new MacroCommand(item, buffered =>
+                operations.Select(key => active.Resolve<ICommand>(key, buffered)).ToArray());
         });
         scope.Register("Movement", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "Movement"));
         scope.Register("StraightMove", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "StraightMove"));
