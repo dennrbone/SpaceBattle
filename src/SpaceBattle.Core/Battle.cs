@@ -14,6 +14,7 @@ public sealed class Battle
     private int step;
     private int nextObjectId = 1;
     private int meteoriteSpawnIndex;
+    private int scheduled;
 
     public Battle(int width, int height, int? movementFuelCost = null, string? movementJson = null)
         : this(new BattleConfig
@@ -52,6 +53,17 @@ public sealed class Battle
     public IReadOnlyList<BattleEvent> Events => events;
     public event Action<BattleEvent>? EventRecorded;
 
+    internal void ClaimForScheduling()
+    {
+        if (Interlocked.CompareExchange(ref scheduled, 1, 0) != 0)
+            throw new InvalidOperationException("This battle already belongs to a scheduler.");
+        if (orders.Count != 0)
+        {
+            Volatile.Write(ref scheduled, 0);
+            throw new InvalidOperationException("Drain the battle's orders before scheduling it.");
+        }
+    }
+
     public Ship AddShip(int shipId, int playerId, Vector2D position, Vector2D velocity, int fuel)
     {
         if (!field.Contains(position.X, position.Y))
@@ -68,9 +80,9 @@ public sealed class Battle
         step,
         Status,
         WinnerPlayerId,
-        ships.Values.Select(ship => ship.ToSnapshot()).ToArray(),
-        rockets.Select(rocket => rocket.ToSnapshot()).ToArray(),
-        meteorites.Select(meteorite => meteorite.ToSnapshot()).ToArray());
+        Array.AsReadOnly(ships.Values.Select(ship => ship.ToSnapshot()).ToArray()),
+        Array.AsReadOnly(rockets.Select(rocket => rocket.ToSnapshot()).ToArray()),
+        Array.AsReadOnly(meteorites.Select(meteorite => meteorite.ToSnapshot()).ToArray()));
 
     public void Submit(MovementOrder order) => Submit(BattleOrder.Move(order.PlayerId, order.ShipId));
 
