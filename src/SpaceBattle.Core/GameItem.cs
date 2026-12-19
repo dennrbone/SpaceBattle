@@ -6,6 +6,8 @@ public sealed class GameItem : IGameItem
 
     public object GetValue(string key) => values[key];
 
+    internal bool TryGetValue(string key, out object? value) => values.TryGetValue(key, out value);
+
     public void SetValue(string key, object value) => values[key] = value;
 }
 

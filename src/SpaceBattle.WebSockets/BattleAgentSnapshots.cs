@@ -24,6 +24,16 @@ public sealed class BattleAgentSnapshots : IBattleSnapshotSink
         }
     }
 
+    public void NotifyMoved(int battleId, int player1Id, int player2Id, Uri reconnect)
+    {
+        lock (gate)
+        {
+            var message = new MovedMessage(battleId, reconnect);
+            connections.GetValueOrDefault((battleId, player1Id))?.EnqueueMove(message);
+            connections.GetValueOrDefault((battleId, player2Id))?.EnqueueMove(message);
+        }
+    }
+
     private void Publish(BattleSnapshotRequest request, int playerId)
     {
         if (connections.TryGetValue((request.BattleId, playerId), out var connection))
@@ -75,12 +85,18 @@ internal sealed record SnapshotMessage(int BattleId, int Step, BattleSnapshot Sn
     public string Type => "battleSnapshot";
 }
 
+internal sealed record MovedMessage(int BattleId, Uri Reconnect)
+{
+    public string Type => "battleMoved";
+}
+
 internal sealed class AgentConnection(int capacity)
 {
     private readonly Channel<object> outgoing = Channel.CreateBounded<object>(capacity);
     private readonly TaskCompletionSource ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object snapshotGate = new();
     private int latestStep = -1;
+    private int moved;
 
     public ChannelReader<object> Outgoing => outgoing.Reader;
     public Task Ended => ended.Task;
@@ -98,6 +114,12 @@ internal sealed class AgentConnection(int capacity)
             latestStep = request.Snapshot.Step;
             Enqueue(new SnapshotMessage(request.BattleId, latestStep, request.Snapshot));
         }
+    }
+
+    public void EnqueueMove(MovedMessage message)
+    {
+        if (Interlocked.Exchange(ref moved, 1) == 0)
+            Enqueue(message);
     }
 
     public bool Enqueue(object message)

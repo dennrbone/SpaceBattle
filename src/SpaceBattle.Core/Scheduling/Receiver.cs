@@ -28,6 +28,20 @@ public sealed class Receiver
     private readonly ConcurrentDictionary<int, GameProxy> games;
     private readonly ConcurrentDictionary<int, BattleReceipts> closed;
 
+    private Func<int, int, int, Guid, IReadOnlyList<BattleOrder>, Task<(ReplyReceipt, int?)>>? durableAdmission;
+
+    public void UseDurableAdmission(Func<int, int, int, Guid, IReadOnlyList<BattleOrder>,
+        Task<(ReplyReceipt Receipt, int? ExpectedStep)>> admission) => durableAdmission = admission;
+
+    public ValueTask<(ReplyReceipt Receipt, int? ExpectedStep)> ReceiveAsync(int battleId, int playerId, int replyToStep,
+        Guid messageId, IReadOnlyList<BattleOrder> orders)
+    {
+        if (durableAdmission is { } persist)
+            return new(persist(battleId, playerId, replyToStep, messageId, orders));
+        var receipt = Receive(battleId, playerId, replyToStep, messageId, orders, out var expected);
+        return new((receipt, expected));
+    }
+
     internal Receiver(ConcurrentDictionary<int, GameProxy> games, ConcurrentDictionary<int, BattleReceipts> closed)
     {
         this.games = games;
@@ -66,7 +80,8 @@ public sealed class Receiver
 // The accepted map is mutable only under the live proxy's gate. The terminal task is shared by both routes.
 internal sealed class BattleReceipts(int player1Id, int player2Id)
 {
-    private readonly Dictionary<(int PlayerId, Guid MessageId), AcceptedReply> accepted = new();
+    private readonly Dictionary<(int PlayerId, Guid MessageId), QueuedPacket> accepted = new();
+    private readonly List<QueuedPacket> inOrder = [];
     private readonly TaskCompletionSource<BattleFinished> finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public int Player1Id { get; } = player1Id;
@@ -85,13 +100,24 @@ internal sealed class BattleReceipts(int player1Id, int player2Id)
         if (!accepted.TryGetValue((playerId, messageId), out var reply))
             return null;
 
-        return reply.Step == replyToStep && reply.Orders.SequenceEqual(orders)
+        return reply.ReplyToStep == replyToStep && reply.Orders.SequenceEqual(orders)
             ? ReplyReceipt.Accepted
             : ReplyReceipt.MessageIdConflict;
     }
 
-    public void Accept(int playerId, int replyToStep, Guid messageId, BattleOrder[] orders) =>
-        accepted.Add((playerId, messageId), new AcceptedReply(replyToStep, orders));
+    public PacketState[] Capture() => inOrder.Select(packet => packet.Capture()).ToArray();
 
-    private readonly record struct AcceptedReply(int Step, BattleOrder[] Orders);
+    public void Accept(QueuedPacket packet)
+    {
+        accepted.Add((packet.PlayerId, packet.MessageId), packet);
+        inOrder.Add(packet);
+    }
+}
+
+internal sealed record QueuedPacket(int PlayerId, int ReplyToStep, Guid MessageId, BattleOrder[] Orders)
+{
+    internal PacketState Capture() => PacketState.From(PlayerId, ReplyToStep, MessageId, Orders);
+
+    internal static QueuedPacket Restore(PacketState state) =>
+        new(state.PlayerId, state.ReplyToStep, state.MessageId, Array.ConvertAll(state.Orders, order => order.ToOrder()));
 }

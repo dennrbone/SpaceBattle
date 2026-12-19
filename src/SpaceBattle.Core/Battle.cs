@@ -1,6 +1,6 @@
 namespace SpaceBattle.Core;
 
-public sealed class Battle
+public sealed partial class Battle
 {
     private readonly BattleConfig config;
     private readonly Battlefield field;
@@ -53,11 +53,11 @@ public sealed class Battle
     public IReadOnlyList<BattleEvent> Events => events;
     public event Action<BattleEvent>? EventRecorded;
 
-    internal void ClaimForScheduling()
+    internal void ClaimForScheduling(bool restoring = false)
     {
         if (Interlocked.CompareExchange(ref scheduled, 1, 0) != 0)
             throw new InvalidOperationException("This battle already belongs to a scheduler.");
-        if (orders.Count != 0)
+        if (!restoring && orders.Count != 0)
         {
             Volatile.Write(ref scheduled, 0);
             throw new InvalidOperationException("Drain the battle's orders before scheduling it.");

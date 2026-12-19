@@ -72,6 +72,39 @@ public sealed class BattleScheduler : IDisposable
         }
     }
 
+    public GameProxy RestoreBattle(GameState state,
+        IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies = null) =>
+        RestoreBattle(state, strategies, null);
+
+    internal GameProxy RestoreBattle(GameState state,
+        IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies, Func<BattleProgress, Task<bool>>? persist)
+    {
+        var battle = state.Restore(strategies);
+        battle.ClaimForScheduling(restoring: true);
+        var proxy = new GameProxy(state.BattleId, state.Player1Id, state.Player2Id, battle,
+            owner: null, services, state.PacketCapacity);
+        proxy.Restore(state, persist);
+
+        lock (lifecycle)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (games.ContainsKey(state.BattleId) || closed.ContainsKey(state.BattleId))
+                throw new InvalidOperationException("The battle ID is already registered.");
+
+            var owner = SelectWorker(state.BattleId, workers.Values.Where(worker => !worker.Draining).ToArray());
+            proxy.AssignRestoredOwner(owner.Dispatch);
+            games.TryAdd(state.BattleId, proxy);
+            return proxy;
+        }
+    }
+
+    public void Relinquish(int battleId, GameProxy game)
+    {
+        game.Detach();
+        games.TryRemove(new KeyValuePair<int, GameProxy>(battleId, game));
+        closed.TryRemove(battleId, out _);
+    }
+
     public int AddWorker()
     {
         lock (lifecycle)
@@ -172,17 +205,17 @@ public sealed class BattleScheduler : IDisposable
 
     public void Dispose()
     {
-        GameProxy[] active;
+        KeyValuePair<int, GameProxy>[] active;
         lock (lifecycle)
         {
             if (disposed)
                 return;
 
             disposed = true;
-            active = games.Values.ToArray();
+            active = games.ToArray();
         }
 
-        var pending = active.Select(game => (Task)game.StopAsync());
+        var pending = active.Select(game => DisposeBattleAsync(game.Key, game.Value));
         Task.WhenAll(pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
         retirement.Wait();
         try
@@ -197,6 +230,19 @@ public sealed class BattleScheduler : IDisposable
         {
             retirement.Release();
         }
+    }
+
+    private async Task DisposeBattleAsync(int id, GameProxy game)
+    {
+        if (game.SavesProgress)
+        {
+            // The durable host normally checkpoints and detaches first. If it is being
+            // disposed after a failed startup, leave recovery to the last disk record.
+            await game.FreezeAsync().ConfigureAwait(false);
+            Relinquish(id, game);
+        }
+        else
+            await game.StopAsync().ConfigureAwait(false);
     }
 
     private sealed record Worker(BattleDispatchThread Dispatch)
