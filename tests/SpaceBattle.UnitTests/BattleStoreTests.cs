@@ -42,6 +42,45 @@ public sealed class BattleStoreTests
     }
 
     [Fact]
+    public async Task AtomicWritePreservesAnExistingTemporaryFileAndTheOriginalWriteError()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"spacebattle-journal-{Guid.NewGuid():N}");
+        try
+        {
+            using var store = new BattleStore(path, 0);
+            var destination = Path.Combine(path, "1.json");
+            var temporary = Path.Combine(path, "1.json.tmp");
+            await File.WriteAllTextAsync(destination, "previous checkpoint");
+            await File.WriteAllTextAsync(temporary, "another writer's file");
+            await Assert.ThrowsAsync<IOException>(() => store.WriteAtomicallyAsync(destination, temporary,
+                _ => throw new InvalidOperationException("The existing temporary file must never be opened for writing."),
+                overwrite: true));
+            Assert.Equal("another writer's file", await File.ReadAllTextAsync(temporary));
+            File.Delete(temporary);
+
+            var writeFailure = new IOException("Write interrupted.");
+            var moved = temporary + ".moved";
+            var error = await Assert.ThrowsAsync<IOException>(() => store.WriteAtomicallyAsync(destination, temporary,
+                async stream =>
+                {
+                    await stream.WriteAsync("partial checkpoint"u8.ToArray());
+                    await stream.DisposeAsync();
+                    File.Move(temporary, moved);
+                    Directory.CreateDirectory(temporary);
+                    throw writeFailure;
+                }, overwrite: true));
+            Assert.Same(writeFailure, error);
+            Assert.Equal("previous checkpoint", await File.ReadAllTextAsync(destination));
+            Assert.True(Directory.Exists(temporary));
+            Assert.Equal(0, store.BytesWritten);
+        }
+        finally
+        {
+            Directory.Delete(path, recursive: true);
+        }
+    }
+
+    [Fact]
     public void DirectoryCannotBeReopenedAsAnotherNode()
     {
         var path = Path.Combine(Path.GetTempPath(), $"spacebattle-journal-{Guid.NewGuid():N}");

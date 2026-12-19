@@ -288,7 +288,7 @@ internal sealed class BattleMigration : BackgroundService
         try
         {
             var journal = RequireJournal(slot);
-            var game = slot.Game!;
+            var game = slot.Game ?? throw new InvalidOperationException("The scheduler no longer owns this battle.");
             // The slot gate excludes admission until the durable fence is written and the live route is removed.
             var final = game.CaptureState();
             Validate(final, ticket.BattleId);
@@ -308,14 +308,9 @@ internal sealed class BattleMigration : BackgroundService
         }
     }
 
-    private async Task AbortSourceAsync(Slot slot, TransferTicket ticket)
-    {
-        await slot.Gate.WaitAsync();
-        try
+    private Task AbortSourceAsync(Slot slot, TransferTicket ticket) =>
+        ChangeCurrentTransferAsync(slot, ticket, LocalOwnership.Preparing, async journal =>
         {
-            var journal = RequireJournal(slot);
-            if (journal.Ownership != LocalOwnership.Preparing || journal.CurrentTransfer != ticket.TransferId)
-                return;
             try
             {
                 await SaveAsync(slot, journal.Change(ticket, TransferPhase.Aborted) with
@@ -331,6 +326,20 @@ internal sealed class BattleMigration : BackgroundService
             }
             slot.Rollback = null;
             slot.Game?.Resume();
+        });
+
+    private static bool IsCurrentTransfer(BattleJournal journal, TransferTicket ticket, LocalOwnership ownership) =>
+        journal.Ownership == ownership && Nullable.Equals(journal.CurrentTransfer, ticket.TransferId);
+
+    private async Task ChangeCurrentTransferAsync(Slot slot, TransferTicket ticket, LocalOwnership ownership,
+        Func<BattleJournal, Task> change)
+    {
+        await slot.Gate.WaitAsync();
+        try
+        {
+            var journal = RequireJournal(slot);
+            if (IsCurrentTransfer(journal, ticket, ownership))
+                await change(journal);
         }
         finally
         {
@@ -343,8 +352,8 @@ internal sealed class BattleMigration : BackgroundService
         await slot.Confirmation.WaitAsync();
         try
         {
-            if (slot.Journal is not { Ownership: LocalOwnership.Released } journal ||
-                journal.CurrentTransfer != ticket.TransferId)
+            var journal = RequireJournal(slot);
+            if (!IsCurrentTransfer(journal, ticket, LocalOwnership.Released))
                 return;
             var final = journal.Snapshot!;
             try
@@ -355,20 +364,12 @@ internal sealed class BattleMigration : BackgroundService
                 if (remote?.Phase != TransferPhase.Committed)
                     return;
 
-                await slot.Gate.WaitAsync();
-                try
+                await ChangeCurrentTransferAsync(slot, ticket, LocalOwnership.Released, async current =>
                 {
-                    journal = RequireJournal(slot);
-                    if (journal.Ownership != LocalOwnership.Released || journal.CurrentTransfer != ticket.TransferId)
-                        return;
-                    await SaveAsync(slot, journal.Change(ticket, TransferPhase.Committed) with { Ownership = LocalOwnership.Forwarded });
+                    await SaveAsync(slot, current.Change(ticket, TransferPhase.Committed) with { Ownership = LocalOwnership.Forwarded });
                     var address = GetReconnectAddress(ticket.BattleId, final.Player1Id)!;
                     snapshots.NotifyMoved(ticket.BattleId, final.Player1Id, final.Player2Id, address);
-                }
-                finally
-                {
-                    slot.Gate.Release();
-                }
+                });
             }
             catch (Exception error) when (PeerError(error) || StorageOrSnapshotError(error))
             {

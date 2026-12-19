@@ -188,16 +188,24 @@ internal sealed class BattleStore : IDisposable
 
     private async Task WriteFileAsync<T>(string path, T value, bool overwrite)
     {
-        var temporary = path + $".{Guid.NewGuid():N}.tmp";
         var content = JsonSerializer.SerializeToUtf8Bytes(value, Json);
         var envelope = new StoredBattle(Convert.ToHexString(SHA256.HashData(content)), content);
+        var temporary = path + $".{Guid.NewGuid():N}.tmp";
+        await WriteAtomicallyAsync(path, temporary, stream => JsonSerializer.SerializeAsync(stream, envelope, Json), overwrite)
+            .ConfigureAwait(false);
+    }
+
+    internal async Task WriteAtomicallyAsync(string path, string temporary, Func<FileStream, Task> write, bool overwrite)
+    {
+        // A failed CreateNew does not grant ownership of the temporary path.
+        var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+            bufferSize: 4096, useAsync: true);
         try
         {
             long length;
-            await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                bufferSize: 4096, useAsync: true))
+            await using (stream)
             {
-                await JsonSerializer.SerializeAsync(stream, envelope, Json).ConfigureAwait(false);
+                await write(stream).ConfigureAwait(false);
                 stream.Flush(flushToDisk: true);
                 length = stream.Length;
             }
@@ -207,8 +215,10 @@ internal sealed class BattleStore : IDisposable
         catch
         {
             try { File.Delete(temporary); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                // Preserve the write failure even if the temporary file cannot be removed.
+            }
             throw;
         }
     }

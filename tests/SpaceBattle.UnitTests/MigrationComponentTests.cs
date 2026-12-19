@@ -7,6 +7,7 @@ using System.Security.Cryptography.X509Certificates;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -95,7 +96,9 @@ public sealed class MigrationComponentTests
             request.Headers.Add("X-SpaceBattle-Node", node);
             request.Content = JsonContent.Create(body, options: GameState.Json);
             if (operation == "stage" && phase == TransferPhase.Staged)
-                request.Headers.Add("X-Test-Buffered", "1");
+                request.Headers.Add("X-Test-Body-Feature", "buffered");
+            if (operation == "status" && phase == TransferPhase.Staged)
+                request.Headers.Add("X-Test-Body-Feature", "absent");
             using var response = await target.Client.SendAsync(request);
             Assert.Equal(status, response.StatusCode);
             if (phase.HasValue)
@@ -111,7 +114,7 @@ public sealed class MigrationComponentTests
         var config = new BattleConfig { InitialShips = [new(10, 1, new(1, 1), 0, 0), new(20, 2, new(8, 8), 0, 0)] };
         var request = new StartBattleRequest(1, 2, config);
         await Assert.ThrowsAsync<InvalidOperationException>(() => service.CreateAsync(RemoteBattle, request, 2, null));
-        await Assert.ThrowsAsync<InvalidDataException>(() => service.CreateAsync(1, request with { Player2Id = 3 }, 2, null));
+        await Assert.ThrowsAsync<InvalidDataException>(() => service.CreateAsync(1, request with { Player2Id = 99 }, 2, null));
         await Assert.ThrowsAsync<InvalidOperationException>(() => service.CreateAsync(0, request, 2, null));
         await Assert.ThrowsAsync<InvalidDataException>(() => service.CreateAsync(1, request with { Player1Id = 2 }, 2, null));
         await Assert.ThrowsAsync<InvalidDataException>(() => service.CreateAsync(1, request with
@@ -163,7 +166,162 @@ public sealed class MigrationComponentTests
     }
 
     [Fact]
-    public async Task UnknownAndMismatchedPeerRepliesKeepReleasedOwnerFencedUntilVerified()
+    public async Task AdmissionRetriesWhileCheckpointWaitsForTheRunningQuantum()
+    {
+        using var releaseQuantum = new ManualResetEventSlim();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var quantumStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        const string strategy = "Collisions.Ship.BlockQuantum";
+        var strategies = new Dictionary<string, Func<IReadOnlyList<Ship>, ICommand>>
+        {
+            [strategy] = _ => new ActionCommand(() =>
+            {
+                quantumStarted.TrySetResult();
+                releaseQuantum.Wait(timeout.Token);
+            })
+        };
+        await using var node = await Node.StartAsync(strategies: strategies);
+        var service = node.Service;
+        var config = new BattleConfig
+        {
+            ShipCollisionRuleKey = strategy,
+            InitialShips = [new(10, 1, new(3, 3), 0, 0), new(20, 2, new(3, 3), 0, 0)]
+        };
+        await service.CreateAsync(1, new(1, 2, config), 2, null);
+        var messageId = Guid.NewGuid();
+        Task<GameState> checkpoint;
+        try
+        {
+            await quantumStarted.Task.WaitAsync(timeout.Token);
+            checkpoint = service.CheckpointAsync(1);
+            Assert.False(checkpoint.IsCompleted);
+            Assert.Equal((ReplyReceipt.RetryLater, (int?)null),
+                await service.ReceiveAsync(1, 1, 0, messageId, []).WaitAsync(timeout.Token));
+        }
+        finally
+        {
+            releaseQuantum.Set();
+        }
+
+        Assert.Empty((await checkpoint.WaitAsync(timeout.Token)).Accepted);
+        await WaitForRequestAsync(node, 0, timeout.Token);
+        Assert.Equal(ReplyReceipt.Accepted, (await service.ReceiveAsync(1, 1, 0, messageId, [])).Receipt);
+        Assert.Equal(messageId, Assert.Single((await service.CheckpointAsync(1)).Accepted).MessageId);
+    }
+
+    [Fact]
+    public async Task BackgroundCompactionRetriesAfterAWriteFailureAndPreservesAcceptedPackets()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"spacebattle-component-{Guid.NewGuid():N}");
+        using var logs = new CompactionLog();
+        await using var node = await Node.StartAsync(directory: path, logs: logs);
+        var service = node.Service;
+        await service.CreateAsync(1, new(1, 2, new BattleConfig()), 2, null);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await WaitForRequestAsync(node, 0, timeout.Token);
+        var checkpointPath = Path.Combine(path, "1.json");
+        var progressPath = Path.Combine(path, "1.progress");
+        var backup = checkpointPath + ".backup";
+        var checkpointBefore = await File.ReadAllBytesAsync(checkpointPath);
+        File.Move(checkpointPath, backup);
+        Directory.CreateDirectory(checkpointPath);
+        var accepted = new List<Guid>();
+        try
+        {
+            var step = 0;
+            while (Directory.GetFiles(progressPath, "*.json").Length < 128)
+            {
+                var open = await WaitForRequestAsync(node, step, timeout.Token);
+                foreach (var player in new[] { 1, 2 })
+                {
+                    var messageId = Guid.NewGuid();
+                    Assert.Equal(ReplyReceipt.Accepted,
+                        (await service.ReceiveAsync(1, player, open.Snapshot.Step, messageId, [])).Receipt);
+                    accepted.Add(messageId);
+                }
+                step = open.Snapshot.Step + 1;
+            }
+            Assert.True(await logs.Failure.Task.WaitAsync(timeout.Token) is IOException or UnauthorizedAccessException);
+            Assert.Equal(checkpointBefore, await File.ReadAllBytesAsync(backup));
+            Assert.True(node.Scheduler.Receiver.IsParticipant(1, 1));
+            Assert.True(Directory.GetFiles(progressPath, "*.json").Length >= 128);
+        }
+        finally
+        {
+            Directory.Delete(checkpointPath);
+            File.Move(backup, checkpointPath);
+        }
+
+        while (Directory.GetFiles(progressPath, "*.json").Length >= 128)
+            await Task.Delay(10, timeout.Token);
+        var saved = await service.CheckpointAsync(1);
+        Assert.Equal(accepted, saved.Accepted.Select(packet => packet.MessageId));
+        Assert.Equal(ReplyReceipt.Accepted, (await service.ReceiveAsync(1, 1, 0, accepted[0], [])).Receipt);
+    }
+
+    [Fact]
+    public async Task SourceRetriesLostAbortUntilTheTargetReleasesItsReservation()
+    {
+        var abortRetried = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempts = 0;
+        var allowDelivery = 0;
+        await using var target = await Node.StartAsync(nodeId: 1, intercept: async (context, next) =>
+        {
+            var operation = context.Request.RouteValues["operation"] as string;
+            if (operation == "stage" && Volatile.Read(ref allowDelivery) == 0)
+            {
+                var original = context.Response.Body;
+                await using var buffer = new MemoryStream();
+                context.Response.Body = buffer;
+                try
+                {
+                    await next(context);
+                }
+                finally
+                {
+                    context.Response.Body = original;
+                }
+                context.Response.Clear();
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                return;
+            }
+            if (operation == "abort" && Volatile.Read(ref allowDelivery) == 0)
+            {
+                if (Interlocked.Increment(ref attempts) >= 2)
+                    abortRetried.TrySetResult();
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                return;
+            }
+            await next(context);
+        });
+        await using var source = await Node.StartAsync(target.Client.BaseAddress!.AbsoluteUri);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await source.Service.CreateAsync(1, new(1, 2, new BattleConfig()), 2, null);
+        var open = await WaitForRequestAsync(source, 0, timeout.Token);
+        var transfer = new MoveBattleRequest(1, Guid.NewGuid());
+        Assert.Equal(TransferPhase.Aborted, (await source.Service.MoveAsync(1, transfer)).Phase);
+        await abortRetried.Task.WaitAsync(timeout.Token);
+        Assert.Equal(TransferPhase.Staged, target.Service.GetStatus(1, transfer.TransferId)!.Phase);
+        Assert.False(target.Scheduler.Receiver.IsParticipant(1, 1));
+        var messageId = Guid.NewGuid();
+        Assert.Equal(ReplyReceipt.Accepted,
+            (await source.Service.ReceiveAsync(1, 1, open.Snapshot.Step, messageId, [])).Receipt);
+
+        Volatile.Write(ref allowDelivery, 1);
+        while (target.Service.GetStatus(1, transfer.TransferId)?.Phase != TransferPhase.Aborted)
+            await Task.Delay(10, timeout.Token);
+        Assert.False(target.Service.IsRegistered(1));
+        Assert.Equal(TransferPhase.Committed,
+            (await source.Service.MoveAsync(1, transfer with { TransferId = Guid.NewGuid() })).Phase);
+        Assert.False(source.Scheduler.Receiver.IsParticipant(1, 1));
+        Assert.True(target.Scheduler.Receiver.IsParticipant(1, 1));
+        Assert.Equal(messageId, Assert.Single((await target.Service.CheckpointAsync(1)).Accepted).MessageId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnknownAndMismatchedPeerRepliesKeepReleasedOwnerFencedUntilVerified(bool releaseAgain)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -250,29 +408,52 @@ public sealed class MigrationComponentTests
         Assert.Equal(TransferPhase.Committed, (await migration.MoveAsync(1, transfer)).Phase);
         Assert.Equal(new Uri("wss://agent.example/ws/battles/1"), migration.GetReconnectAddress(1, 2));
         Assert.Null(migration.GetReconnectAddress(1, 3));
+        Assert.Null(migration.GetReconnectAddress(1, 99));
         Assert.False(source.Scheduler.Receiver.IsParticipant(1, 1));
         // A newer handoff can arrive while the status response for the old epoch is still in flight.
         Volatile.Write(ref mode, 3);
         await migration.CreateAsync(2, new(1, 2, new BattleConfig()), 1, null);
         var outgoing = new MoveBattleRequest(1, Guid.NewGuid());
         var sending = migration.MoveAsync(2, outgoing);
+        Task<MigrationResult>? oldRetry = null;
+        Task<MigrationResult>? nextHandoff = null;
+        var next = new MoveBattleRequest(1, Guid.NewGuid());
         try
         {
             var released = await returning.Task.WaitAsync(timeout.Token);
             Assert.Equal(TransferPhase.Released, migration.GetStatus(2, outgoing.TransferId)!.Phase);
+            oldRetry = migration.MoveAsync(2, outgoing);
             var returned = new TransferTicket(Guid.NewGuid(), 2, 1, 0, released.Epoch + 1);
             var originalState = offers[2].Snapshot;
             await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 migration.IncomingAsync("stage", returned with { TransferId = Guid.NewGuid(), Epoch = released.Epoch }, originalState));
             Assert.Equal(TransferPhase.Staged, (await migration.IncomingAsync("stage", returned, originalState))!.Phase);
             Assert.Equal(TransferPhase.Committed, (await migration.IncomingAsync("commit", returned, originalState))!.Phase);
+            Assert.True(source.Scheduler.Receiver.IsParticipant(2, 1));
+            if (releaseAgain)
+            {
+                nextHandoff = migration.MoveAsync(2, next);
+                while (migration.GetStatus(2, next.TransferId)?.Phase != TransferPhase.Released ||
+                       source.Scheduler.Receiver.IsParticipant(2, 1))
+                    await Task.Delay(5, timeout.Token);
+            }
         }
         finally
         {
             acknowledgeOldOwner.TrySetResult();
         }
         Assert.Equal(TransferPhase.Committed, (await sending).Phase);
-        Assert.True(source.Scheduler.Receiver.IsParticipant(2, 1));
+        Assert.Equal(outgoing.TransferId, (await oldRetry).Ticket.TransferId);
+        if (nextHandoff is null)
+            Assert.True(source.Scheduler.Receiver.IsParticipant(2, 1));
+        else
+        {
+            var result = await nextHandoff;
+            Assert.Equal(TransferPhase.Committed, result.Phase);
+            Assert.Equal(next.TransferId, result.Ticket.TransferId);
+            Assert.Equal(3, result.Ticket.Epoch);
+            Assert.False(source.Scheduler.Receiver.IsParticipant(2, 1));
+        }
 
         Volatile.Write(ref mode, -1);
         await migration.CreateAsync(3, new(1, 2, new BattleConfig()), 1, null);
@@ -284,17 +465,61 @@ public sealed class MigrationComponentTests
     }
 
     [Fact]
+    public async Task AStageResponseDuringShutdownRollsBackWithoutReactivatingTheSuspendedBattle()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var stageReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStage = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var peer = builder.Build();
+        peer.MapPost("/internal/transfers/{id:int}/{transferId:guid}/stage", async (HttpContext context) =>
+        {
+            var offer = (await context.Request.ReadFromJsonAsync<TransferOffer>(GameState.Json))!;
+            stageReceived.TrySetResult();
+            await releaseStage.Task.WaitAsync(timeout.Token);
+            return Results.Json(new MigrationResult(offer.Ticket, TransferPhase.Staged), GameState.Json);
+        });
+        await peer.StartAsync(timeout.Token);
+        await using var source = await Node.StartAsync(peer.Urls.Single());
+        var service = source.Service;
+        await service.CreateAsync(1, new(1, 2, new BattleConfig()), 2, null);
+        var transfer = new MoveBattleRequest(1, Guid.NewGuid());
+        var moving = service.MoveAsync(1, transfer);
+        try
+        {
+            await stageReceived.Task.WaitAsync(timeout.Token);
+            Assert.Equal(TransferPhase.Preparing, service.GetStatus(1, transfer.TransferId)!.Phase);
+            await source.StopAsync();
+        }
+        finally
+        {
+            releaseStage.TrySetResult();
+        }
+        Assert.Equal(TransferPhase.Aborted, (await moving.WaitAsync(timeout.Token)).Phase);
+        Assert.False(source.Scheduler.Receiver.IsParticipant(1, 1));
+        Assert.Null(service.GetReconnectAddress(1, 1));
+    }
+
+    [Fact]
     public async Task DamagedOrUnavailableJournalsKeepTheirIdsReservedWhileOtherBattlesLoad()
     {
         var path = Path.Combine(Path.GetTempPath(), $"spacebattle-component-{Guid.NewGuid():N}");
         var state = State(2);
         var ticket = new TransferTicket(Guid.NewGuid(), 2, 0, 1, 1);
+        var forwarded = new TransferTicket(Guid.NewGuid(), 3, 0, 1, 1);
         using (var store = new BattleStore(path, 0))
         {
             await store.WriteAsync(BattleJournal.Empty(1) with { Ownership = LocalOwnership.Owned, Snapshot = State(1) });
             await store.WriteAsync(BattleJournal.Empty(2).Change(ticket, TransferPhase.Preparing) with
             {
                 Ownership = LocalOwnership.Preparing, CurrentTransfer = ticket.TransferId, Snapshot = state
+            });
+            await store.WriteAsync(BattleJournal.Empty(3).Change(forwarded, TransferPhase.Committed) with
+            {
+                Ownership = LocalOwnership.Forwarded, CurrentTransfer = forwarded.TransferId, Epoch = forwarded.Epoch,
+                Snapshot = State(3) with { Player2Login = "previous-bob" }
             });
         }
         var damaged = Path.Combine(path, "1.json");
@@ -314,6 +539,8 @@ public sealed class MigrationComponentTests
         Assert.True(node.Scheduler.Receiver.IsParticipant(2, 1));
         Assert.Equal(2, (await node.Service.CheckpointAsync(2)).BattleId);
         Assert.Null(node.Service.GetReconnectAddress(1, 1));
+        Assert.NotNull(node.Service.GetReconnectAddress(3, 1));
+        Assert.Null(node.Service.GetReconnectAddress(3, 2));
     }
 
     [Fact]
@@ -402,6 +629,7 @@ public sealed class MigrationComponentTests
             appended with { Incoming = [first] }, appended with { Incoming = [first, second with { ReplyToStep = 1 }],
                 Accepted = [first, second with { ReplyToStep = 1 }] },
             appended with { Cycle = appended.Cycle with { RepliedPlayers = [2, 1] } },
+            appended with { WaitRemaining = TimeSpan.Zero },
             stage with { WaitRemaining = TimeSpan.FromSeconds(4) },
             stage with { Battle = stage.Battle with { NextObjectId = 2 } });
 
@@ -468,12 +696,21 @@ public sealed class MigrationComponentTests
             incoming with { TransferId = Guid.NewGuid() }, State(3)));
         Assert.Equal(TransferPhase.Aborted, (await service.IncomingAsync("abort", incoming, null))!.Phase);
         Assert.False(service.IsRegistered(3));
+        Assert.Null(service.GetReconnectAddress(RemoteBattle, 1));
+        var cancelledBeforeStage = incoming with { TransferId = Guid.NewGuid(), BattleId = RemoteBattle };
+        Assert.Equal(TransferPhase.Aborted, (await service.IncomingAsync("abort", cancelledBeforeStage, null))!.Phase);
+        Assert.Equal(TransferPhase.Aborted, (await service.IncomingAsync("stage", cancelledBeforeStage, State(RemoteBattle)))!.Phase);
+        Assert.False(service.IsRegistered(RemoteBattle));
 
         var config = new BattleConfig
         {
             RuleConfigs = new Dictionary<string, string> { ["Collisions.Ship"] = """["Collisions.Ship.Component"]""" },
             InitialShips = [new(10, 1, new(3, 3), 0, 0), new(20, 2, new(3, 3), 0, 0)]
         };
+        var invalidRule = config with { RuleConfigs = new Dictionary<string, string> { ["Collisions.Ship"] = "null" } };
+        await Assert.ThrowsAsync<FormatException>(() => service.CreateAsync(4, new(1, 2, invalidRule), 2, null));
+        Assert.False(service.IsRegistered(4));
+        Assert.Null(service.GetReconnectAddress(4, 1));
         await service.CreateAsync(3, new(1, 2, config), 2, null);
         var saved = await service.CheckpointAsync(3);
         Assert.Equal("Collisions.Ship.Component", Assert.Single(saved.Battle.CollisionStrategyKeys));
@@ -586,6 +823,31 @@ public sealed class MigrationComponentTests
         Player2Login = "bob"
     };
 
+    private static async Task<BattleSnapshotRequest> WaitForRequestAsync(Node node, int minimumStep, CancellationToken token)
+    {
+        while (true)
+        {
+            if (node.Scheduler.Receiver.GetOpenRequest(1, 1) is { } open && open.Snapshot.Step >= minimumStep)
+                return open;
+            await Task.Delay(5, token);
+        }
+    }
+
+    private sealed class CompactionLog : ILoggerProvider, ILogger
+    {
+        internal TaskCompletionSource<Exception?> Failure { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ILogger CreateLogger(string categoryName) => this;
+        public bool IsEnabled(LogLevel logLevel) => logLevel == LogLevel.Debug;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (formatter(state, exception).StartsWith("Unable to compact progress", StringComparison.Ordinal))
+                Failure.TrySetResult(exception);
+        }
+        public void Dispose() { }
+    }
+
     private sealed class Node(string path, WebApplication app) : IAsyncDisposable
     {
         internal static IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>> CollisionStrategies { get; } =
@@ -603,26 +865,38 @@ public sealed class MigrationComponentTests
         };
 
         internal static async Task<Node> StartAsync(string peer = "http://127.0.0.1:1",
-            string? agentAddress = null, string? directory = null)
+            string? agentAddress = null, string? directory = null, int nodeId = 0,
+            IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies = null,
+            ILoggerProvider? logs = null, Func<HttpContext, RequestDelegate, Task>? intercept = null)
         {
             var path = directory ?? Path.Combine(Path.GetTempPath(), $"spacebattle-component-{Guid.NewGuid():N}");
+            var peerId = 1 - nodeId;
             var app = Program.Build([
-                "--BattleServer:NodeId=0", "--BattleServer:Port=0", "--BattleServer:CertificatePath=",
+                $"--BattleServer:NodeId={nodeId}", "--BattleServer:Port=0", "--BattleServer:CertificatePath=",
                 $"--BattleServer:DataDirectory={path}", $"--BattleServer:ManagementToken={ManagementKey}", "--BattleServer:Players:1:Login=alice",
                 "--BattleServer:Players:1:Password=pass", "--BattleServer:Players:2:Login=bob", "--BattleServer:Players:2:Password=pass",
-                $"--BattleServer:Peers:1:Address={peer}", $"--BattleServer:Peers:1:AgentAddress={agentAddress ?? peer}",
-                $"--BattleServer:Peers:1:Token={PeerKey}",
-                "--BattleServer:PeerTimeoutMs=2000", "--BattleServer:ReplyTimeoutMs=3000", "--Logging:LogLevel:Default=Error"
-            ], CollisionStrategies);
-            app.Use(async (context, next) =>
+                "--BattleServer:Players:3:Login=charlie", "--BattleServer:Players:3:Password=pass",
+                $"--BattleServer:Peers:{peerId}:Address={peer}", $"--BattleServer:Peers:{peerId}:AgentAddress={agentAddress ?? peer}",
+                $"--BattleServer:Peers:{peerId}:Token={PeerKey}",
+                "--BattleServer:PeerTimeoutMs=2000", "--BattleServer:ReplyTimeoutMs=3000", "--Logging:LogLevel:Default=Error",
+                $"--Logging:LogLevel:SpaceBattle.Server.BattleMigration={(logs is null ? "Error" : "Debug")}"
+            ], strategies ?? CollisionStrategies);
+            if (logs is not null)
+                app.Services.GetRequiredService<ILoggerFactory>().AddProvider(logs);
+            app.Use(async (HttpContext context, RequestDelegate next) =>
             {
-                if (context.Request.Headers["X-Test-Buffered"] == "1")
+                if (context.Request.Headers["X-Test-Body-Feature"] == "buffered")
                 {
                     context.Request.EnableBuffering();
                     await context.Request.Body.CopyToAsync(Stream.Null, context.RequestAborted);
                     context.Request.Body.Position = 0;
                 }
-                await next(context);
+                if (context.Request.Headers["X-Test-Body-Feature"] == "absent")
+                    context.Features.Set<IHttpMaxRequestBodySizeFeature>(null);
+                if (intercept is null)
+                    await next(context);
+                else
+                    await intercept(context, next);
             });
             await app.StartAsync();
             return new Node(path, app);
