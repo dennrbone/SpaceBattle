@@ -105,7 +105,8 @@ internal sealed class BattleMigration : BackgroundService
                         .ToDictionary(key => key, key => strategies[key], StringComparer.Ordinal)
                 };
             }
-            var state = GameState.Create(id, request.Player1Id, request.Player2Id, new Battle(config), capacity, timeout) with
+            var state = GameState.Create(id, request.Player1Id, request.Player2Id,
+                new Battle(scheduler.ScopeParent, config), capacity, timeout) with
             {
                 Player1Login = players[request.Player1Id],
                 Player2Login = players[request.Player2Id]
@@ -607,7 +608,7 @@ internal sealed class BattleMigration : BackgroundService
         if (state is null || state.BattleId != id || !players.TryGetValue(state.Player1Id, out var first) ||
             !players.TryGetValue(state.Player2Id, out var second) || state.Player1Login != first || state.Player2Login != second)
             throw new InvalidDataException("The battle ID or player mapping is incompatible with this server.");
-        state.Validate(strategies);
+        state.Validate(strategies, scheduler.ScopeParent);
     }
 
     private void Reserve(TransferTicket ticket)

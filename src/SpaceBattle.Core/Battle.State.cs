@@ -23,7 +23,7 @@ public sealed partial class Battle
         var frame = CaptureFrame(0);
         return new BattleState(settings, config.CollisionStrategies?.Keys.Order(StringComparer.Ordinal).ToArray() ?? [],
             frame.Step, frame.Status, frame.WinnerPlayerId, frame.NextObjectId, frame.MeteoriteSpawnIndex,
-            frame.Ships, frame.Rockets, frame.Meteorites, frame.Orders, frame.Events);
+            frame.Ships, frame.Rockets, frame.Meteorites, frame.Orders, frame.Events, scope.CaptureRegistrations());
     }
 
     internal BattleFrame CaptureFrame(int fromEvent) =>
@@ -39,7 +39,7 @@ public sealed partial class Battle
             orders.Select(OrderState.From).ToArray(), events.GetRange(fromEvent, events.Count - fromEvent).ToArray());
 
     internal static Battle Restore(BattleState state, IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies,
-        Action<BattleScope>? configureScope = null)
+        Action<BattleScope>? configureScope = null, BattleScopeParent? scopeParent = null)
     {
         GameState.Require(state.Config is not null && state.Config.InitialShips is not null && state.Config.MeteoriteSpawns is not null &&
             state.Config.RuleConfigs is not null && state.CollisionStrategyKeys is not null && state.Ships is not null &&
@@ -67,7 +67,8 @@ public sealed partial class Battle
                 throw new InvalidDataException($"Collision strategy '{key}' is unavailable.");
         }
 
-        var battle = new Battle(state.Config! with { CollisionStrategies = factories }, configureScope)
+        var battle = new Battle(state.Config! with { CollisionStrategies = factories }, configureScope, scopeParent,
+            state.Scope, restoring: true)
         {
             step = state.Step,
             Status = state.Status,

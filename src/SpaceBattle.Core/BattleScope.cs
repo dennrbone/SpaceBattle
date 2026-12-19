@@ -1,27 +1,50 @@
+using System.Collections.Immutable;
 using System.Text.Json;
 
 namespace SpaceBattle.Core;
 
-internal sealed class BattleScope
+public sealed class BattleScope
 {
-    internal delegate object Factory(BattleScope scope, object[] args);
+    public delegate object? Factory(BattleScope scope, object[] args);
 
+    private const string BuiltInVersion = "1";
+    private static readonly ThreadLocal<BattleScope?> current = new();
     private static readonly BattleScope shared = CreateShared();
     private readonly Dictionary<string, Factory> factories = new(StringComparer.Ordinal);
-    private readonly BattleScope? parent;
+    private readonly Dictionary<string, string> localVersions = new(StringComparer.Ordinal);
+    private readonly BattleScopeParent parent = BattleScopeParent.Default;
+    private ImmutableDictionary<string, ScopeRegistration> observed = ImmutableDictionary<string, ScopeRegistration>.Empty;
+    private ImmutableDictionary<string, ScopeRegistration> registrations = ImmutableDictionary<string, ScopeRegistration>.Empty;
+    private BattleScopeState? savedState;
+    private bool configuring;
 
     private BattleScope()
     {
     }
 
-    public BattleScope(Battlefield field, int? movementFuelCost, string? movementJson = null)
+    public static BattleScope? Current
+    {
+        get => current.Value;
+        internal set => current.Value = value;
+    }
+
+    internal BattleScope(Battlefield field, int? movementFuelCost, string? movementJson = null)
         : this(new BattleConfig { MovementFuelCost = movementFuelCost, MovementJson = movementJson }, field)
     {
     }
 
-    public BattleScope(BattleConfig config, Battlefield field, Action<BattleScope>? configure = null)
+    internal BattleScope(BattleConfig config, Battlefield field, Action<BattleScope>? configure = null,
+        BattleScopeParent? scopeParent = null, BattleScopeState? restored = null, bool restoring = false)
     {
-        parent = shared;
+        parent = scopeParent ?? BattleScopeParent.Default;
+        if (restoring)
+        {
+            GameState.Require(restored is null || restored.BuiltInVersion == BuiltInVersion, "Unsupported built-in Scope version.");
+            registrations = parent.Restore(restored is null ? [] : restored.Shared, out observed);
+        }
+        else
+            observed = registrations = parent.Current;
+
         Register("Battlefield", (_, _) => field);
         if (config.MovementFuelCost is int fuelCost)
         {
@@ -52,7 +75,9 @@ internal sealed class BattleScope
         var rotateCcwJson = GetRuleJson(config, "RotateCounterClockwise") ?? """["Commands.RotateCounterClockwise"]""";
         var straightMoveJson = GetRuleJson(config, "StraightMove") ?? """["Commands.Move"]""";
 
+        configuring = true;
         configure?.Invoke(this);
+        configuring = false;
         var movementOperations = LoadRuleOperations("Movement", movementJson, "Commands.", "Commands.Move", requireCompatibility: true);
         var fireOperations = LoadRuleOperations("Fire", fireJson, "Commands.", "Commands.FireRocket");
         var rotateCwOperations = LoadRuleOperations("RotateClockwise", rotateCwJson, "Commands.", "Commands.RotateClockwise");
@@ -66,7 +91,40 @@ internal sealed class BattleScope
         Register("StraightMove.config", (_, _) => straightMoveOperations);
     }
 
-    public T Resolve<T>(string key, params object[] args) => (T)FindFactory(key)(this, args);
+    public T Resolve<T>(string key, params object?[] args) =>
+        (T)(IsRegistered(key, out var factory)
+            ? factory(this, args!)
+            : throw new KeyNotFoundException($"IoC key '{key}' is not registered."))!;
+
+    internal void RefreshRegistrations()
+    {
+        var next = parent.Current;
+        if (ReferenceEquals(next, observed))
+            return;
+
+        // A restored battle keeps its saved versions until this parent publishes an update for those keys.
+        foreach (var (key, registration) in next)
+        {
+            if (!ReferenceEquals(observed.GetValueOrDefault(key), registration))
+                registrations = registrations.SetItem(key, registration);
+        }
+        observed = next;
+        savedState = null;
+    }
+
+    internal BattleScopeState CaptureRegistrations() => savedState ??= new(
+        BuiltInVersion,
+        [.. registrations.Values.OrderBy(entry => entry.Key, StringComparer.Ordinal)
+            .Select(entry => new ScopeRegistrationVersion(entry.Key, entry.Version))],
+        [.. localVersions.OrderBy(entry => entry.Key, StringComparer.Ordinal)
+            .Select(entry => new ScopeRegistrationVersion(entry.Key, entry.Value))]);
+
+    internal void ValidateLocalRegistrations(BattleScopeState? restored)
+    {
+        if (restored is not null)
+            GameState.Require(!restored.Local.IsDefault && CaptureRegistrations().Local.SequenceEqual(restored.Local),
+                "The saved local Scope registrations are unavailable.");
+    }
 
     internal bool TryMoveStraight(IGameItem item)
     {
@@ -81,8 +139,8 @@ internal sealed class BattleScope
         }
     }
 
-    internal void Register(string key, Factory factory) =>
-        Resolve<ICommand>("Ioc.Register", key, factory).Execute();
+    internal void Register(string key, Factory factory, string? version = null) =>
+        Resolve<ICommand>("Ioc.Register", key, factory, version).Execute();
 
     internal void RegisterCommand(string key, Factory factory, string[] compatibleRules, string[] dependencies)
     {
@@ -109,22 +167,35 @@ internal sealed class BattleScope
         }));
     }
 
-    private bool IsRegistered(string key) =>
-        factories.ContainsKey(key) || (parent?.IsRegistered(key) ?? false);
-
-    private Factory FindFactory(string key)
+    private bool IsRegistered(string key, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Factory? factory)
     {
-        if (factories.TryGetValue(key, out var factory))
-            return factory;
+        if (factories.TryGetValue(key, out factory))
+            return true;
+        if (registrations.TryGetValue(key, out var registration))
+        {
+            factory = registration.Factory;
+            return true;
+        }
+        return shared.factories.TryGetValue(key, out factory);
+    }
 
-        return parent?.FindFactory(key) ?? throw new KeyNotFoundException($"IoC key '{key}' is not registered.");
+    private void AddFactory(string key, Factory factory, string? version)
+    {
+        factories[key] = factory;
+        if (configuring || version is not null)
+        {
+            localVersions[key] = version ?? "1";
+            savedState = null;
+        }
     }
 
     private static BattleScope CreateShared()
     {
         var scope = new BattleScope();
         scope.factories["Ioc.Register"] = (active, args) =>
-            new ActionCommand(() => active.factories[(string)args[0]] = (Factory)args[1]);
+            new ActionCommand(() => active.AddFactory((string)args[0], (Factory)args[1], (string?)args.ElementAtOrDefault(2)));
+        scope.Register("Scopes.Current", (_, _) => Current);
+        scope.Register("Scopes.Current.Set", (_, args) => new ActionCommand(() => Current = (BattleScope?)args[0]));
 
         GeneratedRegistrations.Register(scope);
 
@@ -174,10 +245,10 @@ internal sealed class BattleScope
 
         foreach (var key in operations)
         {
-            if (key is null || !key.StartsWith(requiredPrefix, StringComparison.Ordinal) || !IsRegistered(key))
+            if (key is null || !key.StartsWith(requiredPrefix, StringComparison.Ordinal) || !IsRegistered(key, out _))
                 throw new FormatException($"{ruleName} contains unknown operation '{key ?? "null"}'.");
 
-            if (requireCompatibility && !IsRegistered($"RuleOperations.{ruleName}.{key}"))
+            if (requireCompatibility && !IsRegistered($"RuleOperations.{ruleName}.{key}", out _))
                 throw new FormatException($"{ruleName} does not allow operation '{key}'.");
         }
 
@@ -194,12 +265,12 @@ internal sealed class BattleScope
         foreach (var key in operations)
         {
             var dependenciesKey = $"CommandDependencies.{key}";
-            if (!IsRegistered(dependenciesKey))
+            if (!IsRegistered(dependenciesKey, out _))
                 continue;
 
             foreach (var dependency in Resolve<string[]>(dependenciesKey))
             {
-                if (!IsRegistered(dependency))
+                if (!IsRegistered(dependency, out _))
                     throw new FormatException($"{ruleName} operation '{key}' requires dependency '{dependency}'.");
             }
         }

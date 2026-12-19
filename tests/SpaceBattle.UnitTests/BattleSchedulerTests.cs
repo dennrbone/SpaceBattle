@@ -9,6 +9,95 @@ public sealed partial class BattleSchedulerTests
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
 
     [Fact]
+    public async Task QuantaKeepTheirScopeAndSharedRegistrationsAcrossUpdatesAndWorkerTransfer()
+    {
+        var parent = new BattleScopeParent();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var observed = new ConcurrentQueue<(string Battle, string? Worker, int Before, int After)>();
+        parent.Update([
+            .. Dependencies(1),
+            new("Commands.Probe", "1", (scope, _) => new ActionCommand(() =>
+            {
+                var active = scope.Resolve<BattleScope>("Scopes.Current");
+                Assert.Same(scope, active);
+                var battle = active.Resolve<string>("BattleName");
+                var before = active.Resolve<int>("Probe.Before");
+                if (battle == "first" && before == 1)
+                {
+                    entered.TrySetResult();
+                    Assert.True(release.Wait(Timeout));
+                }
+                observed.Enqueue((battle, Thread.CurrentThread.Name, before, active.Resolve<int>("Probe.After")));
+            })),
+            new("RuleOperations.Movement.Commands.Probe", "1", (_, _) => true)
+        ]);
+        var config = new BattleConfig
+        {
+            Width = 100,
+            MovementJson = """["Commands.Probe", "Commands.Move"]""",
+            InitialShips = [new(10, 1, new(1, 1), 0, 0), new(20, 2, new(1, 8), 0, 0)]
+        };
+        Battle Create(string name) => new(config, scope => scope.Register("BattleName", (_, _) => name), parent);
+
+        var sink = new SnapshotSink();
+        using var scheduler = new BattleScheduler(2, sink, scopeParent: parent);
+        var first = Create("first");
+        var game = scheduler.StartBattle(1, 1, 2, first, workerIndex: 0);
+        scheduler.StartBattle(2, 1, 2, Create("second"), workerIndex: 1);
+        var firstRequest = await sink.Next(1);
+        var secondRequest = await sink.Next(2);
+        Assert.NotSame(first.Scope.Resolve<ICommand>("Commands.Probe"), first.Scope.Resolve<ICommand>("Commands.Probe"));
+        int updated;
+        try
+        {
+            Reply(1, firstRequest);
+            await entered.Task.WaitAsync(Timeout);
+            await Task.WhenAll(
+                Task.Run(() => parent.Update([.. Dependencies(2), new("Probe.Writer2", "1", (_, _) => 2)])),
+                Task.Run(() => parent.Update([.. Dependencies(3), new("Probe.Writer3", "1", (_, _) => 3)]))).WaitAsync(Timeout);
+            var current = new Battle(parent, new BattleConfig()).Scope;
+            updated = current.Resolve<int>("Probe.Before");
+            Assert.Equal(2, current.Resolve<int>("Probe.Writer2"));
+            Assert.Equal(3, current.Resolve<int>("Probe.Writer3"));
+            Reply(2, secondRequest);
+            var secondResult = (await sink.Next(2)).Snapshot;
+            Assert.Equal(new Vector2D(1 + updated, 1), secondResult.Ships[0].Position);
+            Assert.Contains(("second", "Battle worker 1", updated, updated), observed);
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        var firstResult = await sink.Next(1);
+        Assert.Equal(new Vector2D(2, 1), firstResult.Snapshot.Ships[0].Position);
+        Assert.True(await game.MoveToAsync(1).WaitAsync(Timeout));
+        Reply(1, firstResult);
+        var resultAfterMove = (await sink.Next(1)).Snapshot;
+        Assert.Equal(new Vector2D(2 + updated, 1), resultAfterMove.Ships[0].Position);
+        Assert.Equal(new (string, string?, int, int)[]
+        {
+            ("second", "Battle worker 1", updated, updated),
+            ("first", "Battle worker 0", 1, 1),
+            ("first", "Battle worker 1", updated, updated)
+        }, observed.ToArray());
+
+        void Reply(int id, BattleSnapshotRequest request)
+        {
+            Assert.Equal(ReplyReceipt.Accepted, Send(scheduler, id, 1, request.Snapshot.Step, BattleOrder.Move(1, 10)));
+            Assert.Equal(ReplyReceipt.Accepted, Send(scheduler, id, 2, request.Snapshot.Step));
+        }
+
+        static ScopeRegistration[] Dependencies(int value) =>
+        [
+            new("Probe.Before", value.ToString(), (_, _) => value),
+            new("Probe.After", value.ToString(), (_, _) => value),
+            new("IMovingObject.Velocity", value.ToString(), (_, _) => new Vector2D(value, 0))
+        ];
+    }
+
+    [Fact]
     public async Task Snapshot100PausesAt110AndResumesOnTheOpenReply()
     {
         var sink = new SnapshotSink();

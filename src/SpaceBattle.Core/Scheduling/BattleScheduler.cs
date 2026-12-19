@@ -15,13 +15,14 @@ public sealed class BattleScheduler : IDisposable
     private int nextWorkerId;
     private bool disposed;
 
-    public BattleScheduler(int workerCount, IBattleSnapshotSink snapshots, int pendingPacketCapacity = 2)
-        : this(workerCount, snapshots, Timeout.InfiniteTimeSpan, TimeProvider.System, pendingPacketCapacity)
+    public BattleScheduler(int workerCount, IBattleSnapshotSink snapshots, int pendingPacketCapacity = 2,
+        BattleScopeParent? scopeParent = null)
+        : this(workerCount, snapshots, Timeout.InfiniteTimeSpan, TimeProvider.System, pendingPacketCapacity, scopeParent)
     {
     }
 
     public BattleScheduler(int workerCount, IBattleSnapshotSink snapshots, TimeSpan replyTimeout,
-        TimeProvider timeProvider, int pendingPacketCapacity = 2)
+        TimeProvider timeProvider, int pendingPacketCapacity = 2, BattleScopeParent? scopeParent = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(workerCount);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pendingPacketCapacity);
@@ -33,6 +34,7 @@ public sealed class BattleScheduler : IDisposable
             ArgumentOutOfRangeException.ThrowIfGreaterThan(replyTimeout, TimeSpan.FromMilliseconds(uint.MaxValue - 1));
         }
         this.pendingPacketCapacity = pendingPacketCapacity;
+        ScopeParent = scopeParent ?? BattleScopeParent.Default;
         Receiver = new Receiver(games, closed);
         router = new BattleDispatchThread("Battle router", game => game.Route());
         services = new BattleScheduleServices(router, snapshots, timeProvider, replyTimeout, MoveBattleAsync, RememberClosed);
@@ -41,6 +43,7 @@ public sealed class BattleScheduler : IDisposable
     }
 
     public Receiver Receiver { get; }
+    internal BattleScopeParent ScopeParent { get; }
 
     /// <summary>Transfers exclusive use of a prepared battle to the scheduler.</summary>
     public GameProxy StartBattle(int battleId, int player1Id, int player2Id, Battle battle, int? workerIndex = null)
@@ -79,7 +82,7 @@ public sealed class BattleScheduler : IDisposable
     internal GameProxy RestoreBattle(GameState state,
         IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies, Func<BattleProgress, Task<bool>>? persist)
     {
-        var battle = state.Restore(strategies);
+        var battle = state.Restore(strategies, scopeParent: ScopeParent);
         battle.ClaimForScheduling(restoring: true);
         var proxy = new GameProxy(state.BattleId, state.Player1Id, state.Player2Id, battle,
             owner: null, services, state.PacketCapacity);

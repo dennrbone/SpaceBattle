@@ -242,6 +242,50 @@ public sealed class GameStateTests
     }
 
     [Fact]
+    public async Task ReplayingProgressRestoresVersionsPublishedAfterTheCheckpoint()
+    {
+        const string key = "IMovingObject.Velocity";
+        var parent = new BattleScopeParent();
+        parent.Update(new ScopeRegistration(key, "east", (_, _) => new Vector2D(1, 0)));
+        var battle = new Battle(parent, new BattleConfig
+        {
+            InitialShips = [new(10, 1, new(1, 1), 0, 0), new(20, 2, new(8, 8), 0, 0)]
+        });
+        var saved = GameState.Create(36, 1, 2, battle, 2);
+        var replay = saved;
+        var sink = new SnapshotQueue();
+        using var scheduler = new BattleScheduler(1, sink, scopeParent: parent);
+        var proxy = scheduler.RestoreBattle(saved, null, Persist);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        proxy.Resume();
+        var first = await sink.Messages.Reader.ReadAsync(timeout.Token);
+        await proxy.FreezeAsync().WaitAsync(timeout.Token);
+        parent.Update(new ScopeRegistration(key, "north", (_, _) => new Vector2D(0, 2)));
+        Assert.Equal(ReplyReceipt.Accepted, (await proxy.ReceiveAtBoundaryAsync(1, first.Snapshot.Step,
+            Guid.NewGuid(), [BattleOrder.Move(1, 10)], Persist)).Receipt);
+        Assert.Equal(ReplyReceipt.Accepted, (await proxy.ReceiveAtBoundaryAsync(2, first.Snapshot.Step,
+            Guid.NewGuid(), [], Persist)).Receipt);
+        proxy.Resume();
+
+        var next = await sink.Messages.Reader.ReadAsync(timeout.Token);
+        await proxy.FreezeAsync().WaitAsync(timeout.Token);
+        Assert.Equal(next.Snapshot.Step, replay.Battle.Step);
+        Assert.Equal(new ScopeRegistrationVersion(key, "north"), Assert.Single(replay.Battle.Scope!.Shared));
+        var restored = RoundTrip(replay).Restore(null, scopeParent: parent);
+        Assert.Equal(new Vector2D(1, 3), restored.GetSnapshot().Ships[0].Position);
+        Assert.Equal(new Vector2D(0, 2), restored.GetSnapshot().Ships[0].Velocity);
+        Assert.Equal(new ScopeRegistrationVersion(key, "east"), Assert.Single(saved.Battle.Scope!.Shared));
+        scheduler.Relinquish(36, proxy);
+
+        Task<bool> Persist(BattleProgress progress)
+        {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(progress, GameState.Json);
+            replay = JsonSerializer.Deserialize<BattleProgress>(bytes, GameState.Json)!.Apply(replay);
+            return Task.FromResult(true);
+        }
+    }
+
+    [Fact]
     public async Task FaultNotificationIsCommittedWithItsLastCompletedStep()
     {
         const string key = "Collisions.Ship.Failed.v1";

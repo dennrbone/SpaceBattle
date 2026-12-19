@@ -1,10 +1,13 @@
+using System.Text.Json.Serialization;
+
 namespace SpaceBattle.Core;
 
 // The accumulated history lives in the checkpoint and earlier records. A record carries
 // the mutable simulation state, new events and at most one newly accepted packet.
 internal sealed record BattleProgress(BattleFrame? Frame, int EventOffset, int? OpenStep, int RemainingTicks,
     int[] RepliedPlayers, BattleSnapshotRequest? OpenedRequest, BattleEndReason? EndReason, int CompletedStep,
-    TimeSpan? WaitRemaining, int MailboxCount, int IncomingCount, PacketState? AcceptedPacket)
+    TimeSpan? WaitRemaining, int MailboxCount, int IncomingCount, PacketState? AcceptedPacket,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BattleScopeState? Scope = null)
 {
     internal GameState Apply(GameState previous)
     {
@@ -34,9 +37,12 @@ internal sealed record BattleProgress(BattleFrame? Frame, int EventOffset, int? 
             open = request;
         }
 
+        var battle = Frame is { } frame ? frame.Apply(previous.Battle, [.. previous.Battle.Events, .. frame.Events]) : previous.Battle;
+        if (Scope is not null)
+            battle = battle with { Scope = Scope };
         return previous with
         {
-            Battle = Frame is { } frame ? frame.Apply(previous.Battle, [.. previous.Battle.Events, .. frame.Events]) : previous.Battle,
+            Battle = battle,
             Cycle = new BattleCycleState(published, OpenStep, RemainingTicks, RepliedPlayers),
             OpenRequest = open,
             EndReason = EndReason,
