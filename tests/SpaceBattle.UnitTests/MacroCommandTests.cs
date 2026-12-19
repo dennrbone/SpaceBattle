@@ -9,7 +9,7 @@ public class MacroCommandTests
     [InlineData(true)]
     public void RestoresPositionAndFuelAfterAPartialChange(bool rejectsMovement)
     {
-        var ship = new Ship(1, new(1, 2), new(1, 1), 5);
+        var ship = new Battle(5, 5).AddShip(10, 1, new(1, 2), new(1, 1), 5);
         Exception failure = rejectsMovement
             ? new OutsideBattlefieldException()
             : new InvalidOperationException("The second command failed.");

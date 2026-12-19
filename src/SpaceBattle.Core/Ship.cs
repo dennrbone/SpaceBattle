@@ -2,12 +2,15 @@ namespace SpaceBattle.Core;
 
 public sealed class Ship
 {
-    internal Ship(int playerId, Vector2D position, Vector2D velocity, int fuel)
-        : this(0, playerId, position, Math.Atan2(velocity.Y, velocity.X), double.Hypot(velocity.X, velocity.Y), fuel)
+    private readonly BattleScope scope;
+
+    internal Ship(BattleScope scope, int id, int playerId, Vector2D position, Vector2D velocity, int fuel)
+        : this(scope, id, playerId, position, Math.Atan2(velocity.Y, velocity.X), double.Hypot(velocity.X, velocity.Y), fuel)
     {
     }
 
     internal Ship(
+        BattleScope scope,
         int id,
         int playerId,
         Vector2D position,
@@ -19,6 +22,7 @@ public sealed class Ship
     {
         ArgumentOutOfRangeException.ThrowIfNegative(fuel);
         ArgumentOutOfRangeException.ThrowIfNegative(rockets);
+        this.scope = scope;
         Id = id;
         PlayerId = playerId;
         IsTanker = isTanker;
@@ -46,7 +50,7 @@ public sealed class Ship
 
     public double Direction => (double)Item.GetValue(nameof(Direction));
 
-    public Vector2D Velocity => VelocityStrategy.Calculate(Item);
+    public Vector2D Velocity => scope.Resolve<Vector2D>("IMovingObject.Velocity", Item);
 
     public int Fuel
     {

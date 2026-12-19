@@ -10,6 +10,7 @@ public sealed class AdapterSourceGenerator : IIncrementalGenerator
 {
     private const string GenerateAdapterAttributeName = "SpaceBattle.Core.GenerateAdapterAttribute";
     private const string GenerateCommandAttributeName = "SpaceBattle.Core.GenerateCommandAttribute";
+    private const string CompatibleRuleAttributeName = "SpaceBattle.Core.CompatibleRuleAttribute";
     private const string ComputedAttributeName = "SpaceBattle.Core.ComputedAttribute";
     private const string DependencyAttributeName = "SpaceBattle.Core.DependencyAttribute";
 
@@ -125,6 +126,7 @@ public sealed class AdapterSourceGenerator : IIncrementalGenerator
         var constructor = command.InstanceConstructors[0];
         var itemIndex = 0;
         var arguments = new List<string>();
+        var dependencies = new List<string>();
         foreach (var parameter in constructor.Parameters)
         {
             if (HasAttribute(parameter.Type, GenerateAdapterAttributeName))
@@ -132,19 +134,28 @@ public sealed class AdapterSourceGenerator : IIncrementalGenerator
                 var ns = parameter.Type.ContainingNamespace.ToDisplayString();
                 var stem = GetStem(parameter.Type.Name);
                 arguments.Add(SourceTemplates.RenderAdapterArgument(ns, stem, parameter.Type.Name, itemIndex++));
+                dependencies.Add($"\"{parameter.Type.Name}.AdapterFactory\"");
             }
             else
             {
                 var type = parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
                 arguments.Add(SourceTemplates.RenderDependencyArgument(type, parameter.Type.Name));
+                dependencies.Add($"\"{parameter.Type.Name}\"");
             }
         }
+
+        var compatibleRules = command.GetAttributes()
+            .Where(static attribute => attribute.AttributeClass!.ToDisplayString() == CompatibleRuleAttributeName)
+            .Select(static attribute => Microsoft.CodeAnalysis.CSharp.SymbolDisplay.FormatLiteral(
+                (string)attribute.ConstructorArguments[0].Value!, quote: true));
 
         return SourceTemplates.RenderResource("CommandRegistration.txt", new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["CommandName"] = command.Name,
             ["CommandType"] = commandType,
-            ["Arguments"] = string.Join(", ", arguments)
+            ["Arguments"] = string.Join(", ", arguments),
+            ["CompatibleRules"] = string.Join(", ", compatibleRules),
+            ["Dependencies"] = string.Join(", ", dependencies)
         });
     }
 

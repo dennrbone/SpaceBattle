@@ -11,6 +11,7 @@ internal readonly record struct FuelTransferRequest(int Amount);
 internal readonly record struct FuelTransferLimit(int MaxAmount);
 
 [GenerateCommand]
+[CompatibleRule("Movement")]
 internal sealed class Move(IMovingObject target) : ICommand
 {
     public void Execute()
@@ -35,6 +36,7 @@ internal sealed class Move(IMovingObject target) : ICommand
 }
 
 [GenerateCommand]
+[CompatibleRule("Movement")]
 internal sealed class CheckFuel(IFuelTank target, MovementFuelCost cost) : ICommand
 {
     public void Execute()
@@ -45,6 +47,7 @@ internal sealed class CheckFuel(IFuelTank target, MovementFuelCost cost) : IComm
 }
 
 [GenerateCommand]
+[CompatibleRule("Movement")]
 internal sealed class BurnFuel(IFuelTank target, MovementFuelCost cost) : ICommand
 {
     public void Execute()

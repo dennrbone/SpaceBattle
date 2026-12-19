@@ -38,7 +38,8 @@ public sealed partial class Battle
                 meteorite.Direction, (double)meteorite.Item.GetValue("Speed"))).ToArray(),
             orders.Select(OrderState.From).ToArray(), events.GetRange(fromEvent, events.Count - fromEvent).ToArray());
 
-    internal static Battle Restore(BattleState state, IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies)
+    internal static Battle Restore(BattleState state, IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies,
+        Action<BattleScope>? configureScope = null)
     {
         GameState.Require(state.Config is not null && state.Config.InitialShips is not null && state.Config.MeteoriteSpawns is not null &&
             state.Config.RuleConfigs is not null && state.CollisionStrategyKeys is not null && state.Ships is not null &&
@@ -66,7 +67,7 @@ public sealed partial class Battle
                 throw new InvalidDataException($"Collision strategy '{key}' is unavailable.");
         }
 
-        var battle = new Battle(state.Config! with { CollisionStrategies = factories })
+        var battle = new Battle(state.Config! with { CollisionStrategies = factories }, configureScope)
         {
             step = state.Step,
             Status = state.Status,
@@ -80,7 +81,7 @@ public sealed partial class Battle
             GameState.Require(saved is not null && battle.field.Contains(saved.Position.X, saved.Position.Y) &&
                 double.IsFinite(saved.BaseDirection) && double.IsFinite(saved.Direction) &&
                 double.IsFinite(saved.Speed) && saved.Speed >= 0, "Invalid ship state.");
-            var ship = new Ship(saved.Id, saved.PlayerId, saved.Position, saved.BaseDirection, saved.Speed,
+            var ship = new Ship(battle.scope, saved.Id, saved.PlayerId, saved.Position, saved.BaseDirection, saved.Speed,
                 saved.Fuel, saved.Rockets, saved.IsTanker) { IsActive = saved.IsActive };
             ship.Item.SetValue("DirectionStep", saved.DirectionStep);
             ship.Item.SetValue("Direction", saved.Direction);
@@ -94,13 +95,13 @@ public sealed partial class Battle
         {
             GameState.Require(saved is not null, "Missing rocket state.");
             ValidateMovingObject(saved.Id, saved.Position, saved.Direction, saved.Speed);
-            battle.rockets.Add(new Rocket(saved.Id, saved.OwnerPlayerId, saved.Position, saved.Direction, saved.Speed));
+            battle.rockets.Add(new Rocket(battle.scope, saved.Id, saved.OwnerPlayerId, saved.Position, saved.Direction, saved.Speed));
         }
         foreach (var saved in state.Meteorites!)
         {
             GameState.Require(saved is not null, "Missing meteorite state.");
             ValidateMovingObject(saved.Id, saved.Position, saved.Direction, saved.Speed);
-            battle.meteorites.Add(new Meteorite(saved.Id, saved.Position, saved.Direction, saved.Speed));
+            battle.meteorites.Add(new Meteorite(battle.scope, saved.Id, saved.Position, saved.Direction, saved.Speed));
         }
 
         foreach (var command in state.Orders!)

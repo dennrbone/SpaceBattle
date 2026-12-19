@@ -17,6 +17,12 @@ internal sealed class GenerateAdapterAttribute : Attribute;
 [AttributeUsage(AttributeTargets.Class)]
 internal sealed class GenerateCommandAttribute : Attribute;
 
+[AttributeUsage(AttributeTargets.Class, AllowMultiple = true)]
+internal sealed class CompatibleRuleAttribute(string ruleName) : Attribute
+{
+    public string RuleName { get; } = ruleName;
+}
+
 [AttributeUsage(AttributeTargets.Property)]
 internal sealed class ComputedAttribute : Attribute;
 

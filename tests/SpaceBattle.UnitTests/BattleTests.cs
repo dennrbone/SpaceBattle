@@ -69,7 +69,7 @@ public class BattleTests
     public void ScopeRequiresARegisteredCommandKey()
     {
         var scope = new BattleScope(new Battlefield(5, 5), null);
-        var ship = new Ship(1, new(1, 1), new(1, 0), 3);
+        var ship = new Ship(scope, 10, 1, new(1, 1), new(1, 0), 3);
 
         Assert.IsType<MacroCommand>(scope.Resolve<ICommand>("Movement", ship.Item));
         Assert.Throws<KeyNotFoundException>(() => scope.Resolve<ICommand>("movement", ship.Item));

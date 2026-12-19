@@ -47,7 +47,7 @@ public class MovementRulesTests
     public void GeneratedMoveObservesFuelAlreadyBurnedAndTheMacroRestoresIt()
     {
         var scope = new BattleScope(new Battlefield(4, 4), 2, FuelBeforeMove);
-        var ship = new Ship(1, new(3, 3), new(0, 0), 3);
+        var ship = new Ship(scope, 10, 1, new(3, 3), new(0, 0), 3);
         var strategy = scope.Resolve<ICommand>("Ioc.Register", "IMovingObject.Velocity",
             (BattleScope.Factory)((_, args) =>
             {
@@ -117,7 +117,7 @@ public class MovementRulesTests
     public void GeneralMacroFactoryLooksUpTheProvidedRuleName()
     {
         var scope = new BattleScope(new Battlefield(5, 5), null);
-        var ship = new Ship(1, new(1, 1), new(1, 0), 0);
+        var ship = new Ship(scope, 10, 1, new(1, 1), new(1, 0), 0);
         var registration = scope.Resolve<ICommand>("Ioc.Register", "Advance.config",
             (BattleScope.Factory)((_, _) => new[] { "Commands.Move" }));
 
@@ -132,7 +132,7 @@ public class MovementRulesTests
     public void ResolvingGeneratedMoveTwiceCreatesDistinctCommandsForTheSameItem()
     {
         var scope = new BattleScope(new Battlefield(6, 6), null);
-        var ship = new Ship(1, new(1, 1), new(1, 0), 0);
+        var ship = new Ship(scope, 10, 1, new(1, 1), new(1, 0), 0);
 
         var first = Assert.IsType<Move>(scope.Resolve<ICommand>("Commands.Move", ship.Item));
         var second = Assert.IsType<Move>(scope.Resolve<ICommand>("Commands.Move", ship.Item));
@@ -149,7 +149,7 @@ public class MovementRulesTests
     {
         var scope = new BattleScope(new Battlefield(6, 6), null);
         var otherScope = new BattleScope(new Battlefield(6, 6), null);
-        var ship = new Ship(1, new(1, 1), new(1, 0), 0);
+        var ship = new Ship(scope, 10, 1, new(1, 1), new(1, 0), 0);
         var created = new List<ICommand>();
         BattleScope.Factory factory = (active, args) =>
         {
@@ -177,7 +177,7 @@ public class MovementRulesTests
         const string json = """["Commands.CheckFuel", "Commands.Move", "Commands.BurnFuel"]""";
         string[] expectedOrder = ["Commands.CheckFuel", "Commands.Move", "Commands.BurnFuel"];
         var scope = new BattleScope(new Battlefield(6, 6), 2, json);
-        var ship = new Ship(1, new(1, 1), new(1, 0), 5);
+        var ship = new Ship(scope, 10, 1, new(1, 1), new(1, 0), 5);
         var created = new List<(string Key, IGameItem Target, ICommand Command)>();
         var executed = new List<ICommand>();
 
@@ -266,8 +266,8 @@ public class MovementRulesTests
     [InlineData("""["Commands.Move", "Commands.RotateClockwise"]""", "does not allow operation 'Commands.RotateClockwise'")]
     [InlineData("""["Commands.FireRocket", "Commands.Move"]""", "does not allow operation 'Commands.FireRocket'")]
     [InlineData("""["Commands.Move", "Commands.Move"]""", "exactly one")]
-    [InlineData("""["Commands.Move", "Commands.CheckFuel"]""", "requires a fuel cost")]
-    [InlineData("""["Commands.Move", "Commands.BurnFuel"]""", "requires a fuel cost")]
+    [InlineData("""["Commands.Move", "Commands.CheckFuel"]""", "requires dependency 'MovementFuelCost'")]
+    [InlineData("""["Commands.Move", "Commands.BurnFuel"]""", "requires dependency 'MovementFuelCost'")]
     public void RejectsInvalidRulesAtBattleCreation(string json, string reason)
     {
         var error = Assert.Throws<FormatException>(() => new Battle(5, 5, movementJson: json));

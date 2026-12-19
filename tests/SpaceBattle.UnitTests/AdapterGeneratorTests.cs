@@ -225,6 +225,64 @@ public class AdapterGeneratorTests
     }
 
     [Fact]
+    public void RegistersANewGeneratedMovementOperationAndItsDependencyBeforeLoadingJson()
+    {
+        const string source = """
+            using SpaceBattle.Core;
+
+            namespace SpaceBattle.GeneratorSample;
+
+            [GenerateCommand]
+            [CompatibleRule("Movement")]
+            internal sealed class RestoreFuel(IFuelTank target, ExtraFuel extra) : ICommand
+            {
+                public void Execute() => target.Fuel += extra.Amount;
+            }
+
+            internal sealed record ExtraFuel(int Amount);
+            """;
+
+        var (driverResult, outputCompilation) = RunGenerator(source);
+        Assert.Empty(driverResult.Diagnostics);
+
+        WithLoadedAssembly(outputCompilation, assembly =>
+        {
+            var commandType = assembly.GetType("SpaceBattle.GeneratorSample.RestoreFuel", throwOnError: true)!;
+            Assert.Equal("Movement", commandType.GetCustomAttribute<CompatibleRuleAttribute>()!.RuleName);
+            var register = assembly.GetType("SpaceBattle.UnitTests.GeneratedRegistrations", throwOnError: true)!
+                .GetMethod("Register", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var extraType = assembly.GetType("SpaceBattle.GeneratorSample.ExtraFuel", throwOnError: true)!;
+            var extra = Activator.CreateInstance(extraType, 2)!;
+            var config = new BattleConfig
+            {
+                Width = 5,
+                Height = 5,
+                MovementFuelCost = 2,
+                MovementJson = """["Commands.RestoreFuel", "Commands.CheckFuel", "Commands.Move"]"""
+            };
+
+            var missingDependency = Assert.Throws<FormatException>(() => new Battle(config, scope => register.Invoke(null, [scope])));
+            Assert.Contains("requires dependency 'ExtraFuel'", missingDependency.Message);
+            Assert.Throws<FormatException>(() => new Battle(config));
+
+            var battle = new Battle(config, scope =>
+            {
+                register.Invoke(null, [scope]);
+                scope.Register("ExtraFuel", (_, _) => extra);
+            });
+            var ship = battle.AddShip(10, 1, new(3, 1), new(1, 0), 0);
+            var move = new MovementOrder(1, 10);
+            battle.Submit(move);
+            battle.Submit(move);
+
+            Assert.Equal((move, OrderResult.Executed), battle.ProcessNextOrder());
+            Assert.Equal((new Vector2D(4, 1), 2), (ship.Position, ship.Fuel));
+            Assert.Equal((move, OrderResult.OutsideBattlefield), battle.ProcessNextOrder());
+            Assert.Equal((new Vector2D(4, 1), 2), (ship.Position, ship.Fuel));
+        });
+    }
+
+    [Fact]
     public void SkipsGenerationWhenCompilationHasNoMarkedDeclarations()
     {
         const string source = """
