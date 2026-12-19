@@ -2,10 +2,11 @@ using System.Net.Http.Headers;
 using System.Net.WebSockets;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Threading.Channels;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using SpaceBattle.Core;
 
 namespace SpaceBattle.WebSockets;
@@ -23,15 +24,20 @@ public static class BattleAgentEndpoint
 
     private sealed record Reply(int BattleId, int ReplyToStep, Guid MessageId, AgentOrder[] Orders);
 
+    private sealed record Receipt(int BattleId, int ReplyToStep, Guid MessageId, string Status,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ReplyReceipt? Reason,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? ExpectedReplyToStep);
+
     public static IEndpointConventionBuilder MapBattleAgents(this IEndpointRouteBuilder routes,
-        SpaceBattleServer server, Receiver receiver)
+        SpaceBattleServer server, BattleScheduler scheduler, BattleAgentSnapshots snapshots)
     {
-        var store = new ReceiptStore(receiver);
+        var stopping = routes.ServiceProvider.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping;
         return routes.MapGet("/ws/battles/{battleId:int}", (HttpContext context, int battleId) =>
-            HandleAsync(context, battleId, server, store));
+            HandleAsync(context, battleId, server, scheduler.Receiver, snapshots, stopping));
     }
 
-    private static async Task HandleAsync(HttpContext context, int battleId, SpaceBattleServer server, ReceiptStore store)
+    private static async Task HandleAsync(HttpContext context, int battleId, SpaceBattleServer server,
+        Receiver receiver, BattleAgentSnapshots snapshots, CancellationToken stopping)
     {
         if (!context.WebSockets.IsWebSocketRequest)
         {
@@ -48,77 +54,106 @@ public static class BattleAgentEndpoint
             return;
         }
 
-        var updates = new SnapshotQueue();
-        using var subscription = server.SubscribeAgent(session, battleId, updates);
-        if (subscription is null)
+        var playerId = session.PlayerId;
+        if (!receiver.IsParticipant(battleId, playerId))
         {
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             return;
         }
 
         using var socket = await context.WebSockets.AcceptWebSocketAsync();
-        var cancellation = context.RequestAborted;
+        var connection = snapshots.Attach(battleId, playerId);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, stopping);
         try
         {
-            await SendAsync(socket, battleId, subscription.InitialSnapshot, cancellation);
-            await ExchangeAsync(socket, updates, store.For(subscription), session.PlayerId, battleId, cancellation);
+            if (receiver.GetOpenRequest(battleId, playerId) is { } open)
+                connection.EnqueueSnapshot(open);
+            await ExchangeAsync(socket, connection, receiver, playerId, battleId, lifetime);
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+        {
+            socket.Abort();
         }
         catch (WebSocketException)
         {
-            // The peer disconnected without a closing handshake.
             socket.Abort();
+        }
+        finally
+        {
+            snapshots.Detach(battleId, playerId, connection);
         }
     }
 
-    private static async Task ExchangeAsync(WebSocket socket, SnapshotQueue updates,
-        BattleReceipts receipts, int playerId, int battleId, CancellationToken cancellation)
+    private static async Task ExchangeAsync(WebSocket socket, AgentConnection connection,
+        Receiver receiver, int playerId, int battleId, CancellationTokenSource lifetime)
     {
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        var buffer = new byte[MaxMessageBytes];
-        var incoming = ReceiveAsync(socket, buffer, receipts, playerId, battleId, lifetime.Token);
-        var next = updates.ReadAsync(lifetime.Token);
+        var send = SendAsync(socket, connection, lifetime.Token);
+        var receive = ReceiveAsync(socket, connection, receiver, playerId, battleId, lifetime.Token);
         try
         {
-            // Only this loop writes to the socket. Snapshot delivery stays live during admission.
-            while (true)
+            var finished = await Task.WhenAny(send, receive, connection.Ended);
+            if (finished == receive)
             {
-                if (await Task.WhenAny(incoming, next) == incoming)
-                {
-                    var (close, receipt) = await incoming;
-                    if (close is { } status)
-                    {
-                        await socket.CloseOutputAsync(status, status.ToString(), cancellation);
-                        return;
-                    }
-
-                    var payload = JsonSerializer.SerializeToUtf8Bytes(receipt, Json);
-                    await socket.SendAsync(payload, WebSocketMessageType.Text, true, cancellation);
-                    receipt!.Delivered();
-                    incoming = ReceiveAsync(socket, buffer, receipts, playerId, battleId, lifetime.Token);
-                    continue;
-                }
-
-                var snapshot = await next;
-                await SendAsync(socket, battleId, snapshot, cancellation);
-                if (snapshot.Status != BattleStatus.InProgress)
-                {
-                    // Cancelling a pending ReceiveAsync aborts the socket. Complete the handshake first.
-                    lifetime.CancelAfter(TimeSpan.FromSeconds(5));
-                    await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Battle finished", lifetime.Token);
-                    return;
-                }
-                next = updates.ReadAsync(lifetime.Token);
+                await receive;
+                // The reader has queued a closing frame. Give the writer time to flush it.
+                lifetime.CancelAfter(TimeSpan.FromSeconds(5));
+                finished = await Task.WhenAny(send, connection.Ended);
             }
+            await finished;
         }
         finally
         {
             lifetime.Cancel();
-            await Task.WhenAll(incoming, next).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await Task.WhenAll(send, receive).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
     }
 
-    private static async Task<(WebSocketCloseStatus? Close, Receipt? Receipt)> ReceiveAsync(
-        WebSocket socket, byte[] buffer, BattleReceipts receipts, int playerId, int battleId, CancellationToken cancellation)
+    private static async Task SendAsync(WebSocket socket, AgentConnection connection, CancellationToken cancellation)
+    {
+        while (true)
+        {
+            var message = await connection.Outgoing.ReadAsync(cancellation);
+            if (message is WebSocketCloseStatus close)
+            {
+                await socket.CloseOutputAsync(close, close.ToString(), cancellation);
+                return;
+            }
+
+            var payload = JsonSerializer.SerializeToUtf8Bytes(message, Json);
+            await socket.SendAsync(payload.AsMemory(), WebSocketMessageType.Text, true, cancellation);
+        }
+    }
+
+    private static async Task ReceiveAsync(WebSocket socket, AgentConnection connection, Receiver receiver,
+        int playerId, int battleId, CancellationToken cancellation)
+    {
+        var buffer = new byte[MaxMessageBytes];
+        while (true)
+        {
+            var (close, reply) = await ReadReplyAsync(socket, buffer, battleId, cancellation);
+            if (close is { } status)
+            {
+                connection.Enqueue(status);
+                return;
+            }
+
+            var orders = Array.ConvertAll(reply!.Orders, order => BattleOrder.FromAgent(playerId, order));
+            var receipt = receiver.Receive(battleId, playerId, reply.ReplyToStep, reply.MessageId, orders,
+                out var expectedStep);
+            var (wireStatus, reason) = receipt switch
+            {
+                ReplyReceipt.Accepted => ("Accepted", (ReplyReceipt?)null),
+                ReplyReceipt.RetryLater => ("RetryLater", (ReplyReceipt?)null),
+                _ => ("Rejected", (ReplyReceipt?)receipt)
+            };
+            if (!connection.Enqueue(new Receipt(battleId, reply.ReplyToStep, reply.MessageId, wireStatus, reason,
+                expectedStep)))
+                return;
+        }
+    }
+
+    private static async Task<(WebSocketCloseStatus? Close, Reply? Reply)> ReadReplyAsync(
+        WebSocket socket, byte[] buffer, int battleId, CancellationToken cancellation)
     {
         var length = 0;
         while (true)
@@ -149,24 +184,6 @@ public static class BattleAgentEndpoint
             || Array.Exists(reply.Orders, order => order is null))
             return (WebSocketCloseStatus.PolicyViolation, null);
 
-        var orders = Array.ConvertAll(reply.Orders, order => BattleOrder.FromAgent(playerId, order));
-        var packet = new AgentPacket(battleId, playerId, reply.ReplyToStep, reply.MessageId, orders);
-        return (null, await receipts.ReceiveAsync(packet, cancellation));
-    }
-
-    private static Task SendAsync(WebSocket socket, int battleId, BattleSnapshot snapshot, CancellationToken cancellation)
-    {
-        var payload = JsonSerializer.SerializeToUtf8Bytes(new { BattleId = battleId, snapshot.Step, Snapshot = snapshot }, Json);
-        return socket.SendAsync(payload, WebSocketMessageType.Text, true, cancellation);
-    }
-
-    private sealed class SnapshotQueue : IBattleObserver
-    {
-        private readonly Channel<BattleSnapshot> snapshots = Channel.CreateBounded<BattleSnapshot>(
-            new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest });
-
-        public void OnUpdate(BattleUpdate update) => snapshots.Writer.TryWrite(update.Snapshot);
-        public Task<BattleSnapshot> ReadAsync(CancellationToken cancellation) =>
-            snapshots.Reader.ReadAsync(cancellation).AsTask();
+        return (null, reply);
     }
 }

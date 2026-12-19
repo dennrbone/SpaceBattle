@@ -97,12 +97,12 @@ public class MacroCommandTests
         Assert.Equal(new Vector2D(3, 2), item.GetValue("Position"));
         Assert.Throws<KeyNotFoundException>(() => item.GetValue(nameof(Ship.Fuel)));
 
-        var reused = scope.Resolve<ICommand>("Movement", item);
-        Assert.Same(movement, reused);
+        var nextMovement = scope.Resolve<ICommand>("Movement", item);
+        Assert.NotSame(movement, nextMovement);
 
         item.SetValue("Direction", Math.PI / 2);
         item.SetValue("Speed", 1d);
-        reused.Execute();
+        nextMovement.Execute();
 
         Assert.Equal(new Vector2D(3, 3), item.GetValue("Position"));
     }
