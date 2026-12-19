@@ -28,6 +28,7 @@ public sealed class GameProxy
     private Transfer? transfer;
     private ITimer? waitingTimer;
     private long waitingSince;
+    private int completedStep;
     private bool routeQueued;
     private bool queued;
     private bool running;
@@ -42,6 +43,7 @@ public sealed class GameProxy
         this.services = services;
         this.pendingPacketCapacity = pendingPacketCapacity;
         cycle = new BattleCycle(battle);
+        completedStep = battle.Step;
         endReason = battle.Status != BattleStatus.InProgress ? BattleEndReason.Natural : null;
     }
 
@@ -65,6 +67,8 @@ public sealed class GameProxy
     }
 
     internal bool IsParticipant(int playerId) => receipts.IsParticipant(playerId);
+
+    internal Task<BattleFinished>? ObserveFinish(int playerId) => receipts.ObserveFinish(playerId);
 
     internal BattleSnapshotRequest? ReadOpenRequest()
     {
@@ -236,7 +240,7 @@ public sealed class GameProxy
             if (cycle is { } finished)
             {
                 var result = finished.Battle.GetSnapshot();
-                ReleaseBattle();
+                ReleaseBattle(result);
                 completion.SetResult(result);
             }
             return;
@@ -287,6 +291,7 @@ public sealed class GameProxy
             active.Execute(packets, advance);
             lock (gate)
             {
+                completedStep = active.Battle.Step;
                 active.FinishQuantum(advance, close);
                 if (close)
                     openRequest = null;
@@ -303,10 +308,11 @@ public sealed class GameProxy
             lock (gate)
             {
                 running = false;
+                endReason = BattleEndReason.Faulted;
                 StopAccepting(BattleEndReason.Faulted);
                 incoming.Clear();
                 mailbox.Clear();
-                ReleaseBattle();
+                ReleaseBattle(null);
                 completion.SetException(error);
             }
         }
@@ -363,13 +369,14 @@ public sealed class GameProxy
         transfer = null;
     }
 
-    private void ReleaseBattle()
+    private void ReleaseBattle(BattleSnapshot? snapshot)
     {
         cycle = null;
         owner = null;
         var host = services!;
         Volatile.Write(ref services, null);
         host.RememberClosed(battleId, receipts);
+        receipts.Finish(new BattleFinished(battleId, completedStep, snapshot, endReason!.Value));
     }
 
     private sealed record Transfer(BattleDispatchThread Target)

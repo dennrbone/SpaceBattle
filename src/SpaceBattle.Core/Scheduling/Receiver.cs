@@ -18,6 +18,9 @@ public enum ReplyReceipt
     MessageIdConflict
 }
 
+/// <summary>On a fault, Step is the last completed boundary and Snapshot is unavailable.</summary>
+public sealed record BattleFinished(int BattleId, int Step, BattleSnapshot? Snapshot, BattleEndReason Reason);
+
 public sealed class Receiver
 {
     public const int MaxOrdersPerReply = 32;
@@ -50,23 +53,30 @@ public sealed class Receiver
     }
 
     /// <summary>Participants can also reconnect to a closed battle to recover an accepted receipt.</summary>
-    public bool IsParticipant(int battleId, int playerId) =>
-        games.TryGetValue(battleId, out var game) ? game.IsParticipant(playerId) :
-        closed.TryGetValue(battleId, out var receipts) && receipts.IsParticipant(playerId);
+    public bool IsParticipant(int battleId, int playerId) => GetBattleFinished(battleId, playerId) is not null;
+
+    public Task<BattleFinished>? GetBattleFinished(int battleId, int playerId) =>
+        games.TryGetValue(battleId, out var game) ? game.ObserveFinish(playerId) :
+        closed.TryGetValue(battleId, out var receipts) ? receipts.ObserveFinish(playerId) : null;
 
     public BattleSnapshotRequest? GetOpenRequest(int battleId, int playerId) =>
         games.TryGetValue(battleId, out var game) && game.IsParticipant(playerId) ? game.ReadOpenRequest() : null;
 }
 
-// Mutable only under the live proxy's gate; read-only once published to Receiver's closed routes.
+// The accepted map is mutable only under the live proxy's gate. The terminal task is shared by both routes.
 internal sealed class BattleReceipts(int player1Id, int player2Id)
 {
     private readonly Dictionary<(int PlayerId, Guid MessageId), AcceptedReply> accepted = new();
+    private readonly TaskCompletionSource<BattleFinished> finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public int Player1Id { get; } = player1Id;
     public int Player2Id { get; } = player2Id;
 
     public bool IsParticipant(int playerId) => playerId == Player1Id || playerId == Player2Id;
+
+    public Task<BattleFinished>? ObserveFinish(int playerId) => IsParticipant(playerId) ? finished.Task : null;
+
+    public void Finish(BattleFinished result) => finished.SetResult(result);
 
     public ReplyReceipt? Check(int playerId, int replyToStep, Guid messageId, IReadOnlyList<BattleOrder> orders)
     {

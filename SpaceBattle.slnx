@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/SpaceBattle.Core/SpaceBattle.Core.csproj" />
+    <Project Path="src/SpaceBattle.Server/SpaceBattle.Server.csproj" />
     <Project Path="src/SpaceBattle.WebSockets/SpaceBattle.WebSockets.csproj" />
   </Folder>
   <Folder Name="/tests/">

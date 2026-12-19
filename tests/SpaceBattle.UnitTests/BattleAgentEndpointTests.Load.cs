@@ -84,15 +84,15 @@ public sealed partial class BattleAgentEndpointTests
                 {
                     await agent.Reply(snapshot.Step, id, orders);
                     var status = await agent.ReadStatus(snapshot.Step, id);
-                    if (status == "RetryLater")
+                    if (status == "retryLater")
                     {
                         samples.RetryLater++;
                         await Task.Yield();
                         continue;
                     }
-                    if (status == "Rejected")
+                    if (status == "rejected")
                         samples.Rejected++;
-                    Assert.Equal("Accepted", status);
+                    Assert.Equal("accepted", status);
                     samples.Accepted++;
                     samples.ReceiptMs[index] = Stopwatch.GetElapsedTime(samples.Started[index]).TotalMilliseconds;
                     break;
@@ -101,7 +101,7 @@ public sealed partial class BattleAgentEndpointTests
                 if (index % 64 == 0)
                 {
                     await agent.Reply(snapshot.Step, id, orders);
-                    await agent.Receipt(snapshot.Step, id, "Accepted");
+                    await agent.Receipt(snapshot.Step, id, "accepted");
                     samples.Replays++;
                 }
             }

@@ -33,14 +33,30 @@ public sealed class BattleAgentSnapshots : IBattleSnapshotSink
     internal AgentConnection Attach(int battleId, int playerId)
     {
         var connection = new AgentConnection(outgoingCapacity);
-        lock (gate)
+        var key = (battleId, playerId);
+        while (true)
         {
-            var key = (battleId, playerId);
-            if (connections.TryGetValue(key, out var previous))
+            AgentConnection? previous;
+            lock (gate)
+            {
+                if (!connections.TryGetValue(key, out previous))
+                {
+                    connections.Add(key, connection);
+                    return connection;
+                }
+            }
+
+            // Wait for this socket's admission before taking the registry lock again.
+            lock (previous.AdmissionGate)
+            lock (gate)
+            {
+                if (connections.GetValueOrDefault(key) != previous)
+                    continue;
                 previous.End();
-            connections[key] = connection;
+                connections[key] = connection;
+                return connection;
+            }
         }
-        return connection;
     }
 
     internal void Detach(int battleId, int playerId, AgentConnection connection)
@@ -54,7 +70,10 @@ public sealed class BattleAgentSnapshots : IBattleSnapshotSink
     }
 }
 
-internal sealed record SnapshotMessage(int BattleId, int Step, BattleSnapshot Snapshot);
+internal sealed record SnapshotMessage(int BattleId, int Step, BattleSnapshot Snapshot)
+{
+    public string Type => "battleSnapshot";
+}
 
 internal sealed class AgentConnection(int capacity)
 {
@@ -65,6 +84,7 @@ internal sealed class AgentConnection(int capacity)
 
     public ChannelReader<object> Outgoing => outgoing.Reader;
     public Task Ended => ended.Task;
+    public object AdmissionGate { get; } = new();
 
     public void End() => ended.TrySetResult();
 

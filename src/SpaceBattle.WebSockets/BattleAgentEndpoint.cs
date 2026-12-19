@@ -16,17 +16,32 @@ public static class BattleAgentEndpoint
     private const int MaxMessageBytes = 64 * 1024;
     private static readonly JsonSerializerOptions Json = new()
     {
-        PropertyNameCaseInsensitive = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         RespectRequiredConstructorParameters = true,
         AllowDuplicateProperties = false,
-        Converters = { new JsonStringEnumConverter(allowIntegerValues: false) }
+        Converters =
+        {
+            new JsonStringEnumConverter<BattleOrderKind>(allowIntegerValues: false),
+            new JsonStringEnumConverter(JsonNamingPolicy.CamelCase, allowIntegerValues: false)
+        }
     };
 
-    private sealed record Reply(int BattleId, int ReplyToStep, Guid MessageId, AgentOrder[] Orders);
+    private sealed record Reply(string Type, int BattleId, int ReplyToStep, Guid MessageId, AgentOrder[] Orders);
 
     private sealed record Receipt(int BattleId, int ReplyToStep, Guid MessageId, string Status,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ReplyReceipt? Reason,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? ExpectedReplyToStep);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? ExpectedReplyToStep)
+    {
+        public string Type => "ordersReceipt";
+    }
+
+    private sealed record FinishedMessage(int BattleId, int Step, BattleSnapshot? Snapshot, BattleEndReason Reason)
+    {
+        public string Type => "battleFinished";
+        public string Status => JsonNamingPolicy.CamelCase.ConvertName(
+            Reason == BattleEndReason.Natural ? Snapshot!.Status.ToString() : Reason.ToString());
+        public int? WinnerPlayerId => Snapshot?.WinnerPlayerId;
+    }
 
     public static IEndpointConventionBuilder MapBattleAgents(this IEndpointRouteBuilder routes,
         SpaceBattleServer server, BattleScheduler scheduler, BattleAgentSnapshots snapshots)
@@ -55,7 +70,7 @@ public static class BattleAgentEndpoint
         }
 
         var playerId = session.PlayerId;
-        if (!receiver.IsParticipant(battleId, playerId))
+        if (receiver.GetBattleFinished(battleId, playerId) is not { } finished)
         {
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             return;
@@ -68,7 +83,7 @@ public static class BattleAgentEndpoint
         {
             if (receiver.GetOpenRequest(battleId, playerId) is { } open)
                 connection.EnqueueSnapshot(open);
-            await ExchangeAsync(socket, connection, receiver, playerId, battleId, lifetime);
+            await ExchangeAsync(socket, connection, receiver, playerId, battleId, finished, lifetime);
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
         {
@@ -85,8 +100,9 @@ public static class BattleAgentEndpoint
     }
 
     private static async Task ExchangeAsync(WebSocket socket, AgentConnection connection,
-        Receiver receiver, int playerId, int battleId, CancellationTokenSource lifetime)
+        Receiver receiver, int playerId, int battleId, Task<BattleFinished> battleFinished, CancellationTokenSource lifetime)
     {
+        var notification = SendFinishedAsync(connection, battleFinished, lifetime.Token);
         var send = SendAsync(socket, connection, lifetime.Token);
         var receive = ReceiveAsync(socket, connection, receiver, playerId, battleId, lifetime.Token);
         try
@@ -104,8 +120,15 @@ public static class BattleAgentEndpoint
         finally
         {
             lifetime.Cancel();
-            await Task.WhenAll(send, receive).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await Task.WhenAll(send, receive, notification).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
+    }
+
+    private static async Task SendFinishedAsync(AgentConnection connection, Task<BattleFinished> battleFinished,
+        CancellationToken cancellation)
+    {
+        var result = await battleFinished.WaitAsync(cancellation);
+        connection.Enqueue(new FinishedMessage(result.BattleId, result.Step, result.Snapshot, result.Reason));
     }
 
     private static async Task SendAsync(WebSocket socket, AgentConnection connection, CancellationToken cancellation)
@@ -138,13 +161,20 @@ public static class BattleAgentEndpoint
             }
 
             var orders = Array.ConvertAll(reply!.Orders, order => BattleOrder.FromAgent(playerId, order));
-            var receipt = receiver.Receive(battleId, playerId, reply.ReplyToStep, reply.MessageId, orders,
-                out var expectedStep);
+            ReplyReceipt receipt;
+            int? expectedStep;
+            lock (connection.AdmissionGate)
+            {
+                if (connection.Ended.IsCompleted)
+                    return;
+                receipt = receiver.Receive(battleId, playerId, reply.ReplyToStep, reply.MessageId, orders,
+                    out expectedStep);
+            }
             var (wireStatus, reason) = receipt switch
             {
-                ReplyReceipt.Accepted => ("Accepted", (ReplyReceipt?)null),
-                ReplyReceipt.RetryLater => ("RetryLater", (ReplyReceipt?)null),
-                _ => ("Rejected", (ReplyReceipt?)receipt)
+                ReplyReceipt.Accepted => ("accepted", (ReplyReceipt?)null),
+                ReplyReceipt.RetryLater => ("retryLater", (ReplyReceipt?)null),
+                _ => ("rejected", (ReplyReceipt?)receipt)
             };
             if (!connection.Enqueue(new Receipt(battleId, reply.ReplyToStep, reply.MessageId, wireStatus, reason,
                 expectedStep)))
@@ -180,7 +210,7 @@ public static class BattleAgentEndpoint
         {
             return (WebSocketCloseStatus.InvalidPayloadData, null);
         }
-        if (reply?.Orders is null || reply.BattleId != battleId || reply.MessageId == Guid.Empty
+        if (reply?.Orders is null || reply.Type != "orders" || reply.BattleId != battleId || reply.MessageId == Guid.Empty
             || Array.Exists(reply.Orders, order => order is null))
             return (WebSocketCloseStatus.PolicyViolation, null);
 

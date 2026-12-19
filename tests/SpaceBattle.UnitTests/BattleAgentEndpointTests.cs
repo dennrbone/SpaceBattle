@@ -17,7 +17,7 @@ namespace SpaceBattle.UnitTests;
 
 public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
 {
-    private static readonly JsonSerializerOptions Json = new() { Converters = { new JsonStringEnumConverter() } };
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
     private readonly ITestOutputHelper output;
     private readonly SpaceBattleServer server = new();
     private readonly BattleAgentSnapshots snapshots = new(outgoingCapacity: 2);
@@ -26,6 +26,7 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
     private readonly WebApplication app;
     private readonly AuthSession alice, bob, outsider;
     private SendGate? sendGate;
+    private ReceiveGate? receiveGate;
     private CancellationToken Token => timeout.Token;
     private const int BattleId = 1;
     private const int WorkerCount = 4;
@@ -45,9 +46,11 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
         app.UseWebSockets();
         app.Use(async (context, next) =>
         {
-            if (context.Request.Query.ContainsKey("holdSend"))
+            var sending = context.Request.Query.ContainsKey("holdSend") ? sendGate : null;
+            var receiving = context.Request.Query.ContainsKey("holdReceive") ? receiveGate : null;
+            if (sending is not null || receiving is not null)
                 context.Features.Set<IHttpWebSocketFeature>(
-                    new GatedWebSocketFeature(context.Features.Get<IHttpWebSocketFeature>()!, sendGate!));
+                    new GatedWebSocketFeature(context.Features.Get<IHttpWebSocketFeature>()!, sending, receiving));
             await next(context);
         });
         app.MapBattleAgents(server, scheduler, snapshots);
@@ -79,13 +82,13 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
         var id = Guid.NewGuid();
         var packet = JsonSerializer.SerializeToUtf8Bytes(new
         {
-            BattleId, ReplyToStep = 0, MessageId = id, PlayerId = bob.PlayerId,
+            Type = "orders", BattleId, ReplyToStep = 0, MessageId = id, PlayerId = bob.PlayerId,
             Orders = new[] { new { ShipId = 10, Kind = "Move", PlayerId = bob.PlayerId },
                              new { ShipId = 20, Kind = "Move", PlayerId = bob.PlayerId } }
-        });
+        }, Json);
         await a.Socket.SendAsync(packet.AsMemory(0, 9), WebSocketMessageType.Text, false, Token);
         await a.Socket.SendAsync(packet.AsMemory(9), WebSocketMessageType.Text, true, Token);
-        await a.Receipt(0, id, "Accepted");
+        await a.Receipt(0, id, "accepted");
         await SendUntilAccepted(b, 0, []);
         await firstTick.ReleaseAndWaitForOrder(battle, Token);
 
@@ -93,7 +96,8 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
         Assert.Equal(new Vector2D(3, 2), next.Ships[0].Position);
         Assert.Equal(initial.Ships[1].Position, next.Ships[1].Position);
         await b.Snapshot(next.Step);
-        await game.StopAsync().WaitAsync(Token);
+        var final = await game.StopAsync().WaitAsync(Token);
+        await Task.WhenAll(a.Finished("stopped", "stopped", final.Step), b.Finished("stopped", "stopped", final.Step));
         Assert.Contains(battle.Events, e => e.Kind == BattleEventKind.OrderRejected
             && e.RejectionReason == OrderResult.ShipNotOwnedByPlayer && e.PlayerId == alice.PlayerId);
     }
@@ -112,6 +116,7 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
         await Denied($"Bearer {outsider.Token}", HttpStatusCode.Forbidden);
         await Denied($"Bearer {alice.Token}", HttpStatusCode.Forbidden, 999);
         Assert.Null(scheduler.Receiver.GetOpenRequest(BattleId, outsider.PlayerId));
+        Assert.False(scheduler.Receiver.IsParticipant(BattleId, outsider.PlayerId));
         await game.StopAsync().WaitAsync(Token);
         await Denied($"Bearer {outsider.Token}", HttpStatusCode.Forbidden);
     }
@@ -124,13 +129,21 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
         await Invalid("{", WebSocketCloseStatus.InvalidPayloadData);
         await Invalid("{}", WebSocketCloseStatus.InvalidPayloadData);
         await Invalid("null");
-        await Invalid($$"""{"BattleId":1,"ReplyToStep":0,"MessageId":"{{id}}","Orders":null}""");
-        await Invalid($$"""{"BattleId":1,"ReplyToStep":0,"MessageId":"{{id}}","Orders":[null]}""");
-        await Invalid($$"""{"BattleId":1,"MessageId":"{{id}}","Orders":[]}""", WebSocketCloseStatus.InvalidPayloadData);
-        await Invalid($$"""{"BattleId":1,"ReplyToStep":0,"MessageId":"{{id}}","Orders":[{"ShipId":10}]}""",
+        await Invalid($$"""{"battleId":1,"replyToStep":0,"messageId":"{{id}}","orders":[]}""", WebSocketCloseStatus.InvalidPayloadData);
+        await Invalid($$"""{"type":"battleSnapshot","battleId":1,"replyToStep":0,"messageId":"{{id}}","orders":[]}""");
+        await Invalid("""{"type":"orders","battleId":1,"replyToStep":0,"messageId":"invalid","orders":[]}""",
             WebSocketCloseStatus.InvalidPayloadData);
-        await Invalid($$"""{"BattleId":2,"ReplyToStep":0,"MessageId":"{{id}}","Orders":[]}""");
-        await Invalid($$"""{"BattleId":1,"ReplyToStep":0,"MessageId":"{{Guid.Empty}}","Orders":[]}""");
+        await Invalid($$"""{"type":"orders","battleId":1,"battleId":1,"replyToStep":0,"messageId":"{{id}}","orders":[]}""",
+            WebSocketCloseStatus.InvalidPayloadData);
+        await Invalid($$"""{"type":"orders","battleId":1,"replyToStep":0,"messageId":"{{id}}","orders":[{"shipId":10,"kind":0}]}""",
+            WebSocketCloseStatus.InvalidPayloadData);
+        await Invalid($$"""{"type":"orders","battleId":1,"replyToStep":0,"messageId":"{{id}}","orders":null}""");
+        await Invalid($$"""{"type":"orders","battleId":1,"replyToStep":0,"messageId":"{{id}}","orders":[null]}""");
+        await Invalid($$"""{"type":"orders","battleId":1,"messageId":"{{id}}","orders":[]}""", WebSocketCloseStatus.InvalidPayloadData);
+        await Invalid($$"""{"type":"orders","battleId":1,"replyToStep":0,"messageId":"{{id}}","orders":[{"shipId":10}]}""",
+            WebSocketCloseStatus.InvalidPayloadData);
+        await Invalid($$"""{"type":"orders","battleId":2,"replyToStep":0,"messageId":"{{id}}","orders":[]}""");
+        await Invalid($$"""{"type":"orders","battleId":1,"replyToStep":0,"messageId":"{{Guid.Empty}}","orders":[]}""");
         await Invalid("[]", WebSocketCloseStatus.InvalidMessageType, WebSocketMessageType.Binary);
         await Invalid(new string(' ', 65536), WebSocketCloseStatus.MessageTooBig, end: false);
         using var a = await Connect(alice);
@@ -206,14 +219,67 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
         Assert.Equal(BattleStatus.Won, final.Status);
         Assert.Equal(alice.PlayerId, final.WinnerPlayerId);
         Assert.InRange(final.Step, 2, 10);
+        await Task.WhenAll(a.Finished("won", "natural", final.Step, alice.PlayerId),
+            b.Finished("won", "natural", final.Step, alice.PlayerId));
         await Reject(b, 0, ReplyReceipt.BattleClosed);
         await a.Reply(0, id, fire);
-        await a.Receipt(0, id, "Accepted");
+        await a.Receipt(0, id, "accepted");
         await a.Reply(1, id, fire);
-        await a.Receipt(1, id, "Rejected", ReplyReceipt.MessageIdConflict);
+        await a.Receipt(1, id, "rejected", ReplyReceipt.MessageIdConflict);
         Assert.Equal(0, a.PendingSnapshots);
         Assert.Equal(0, b.PendingSnapshots);
         Assert.Single(battle.Events, e => e.Kind == BattleEventKind.RocketFired);
+    }
+
+    [Fact]
+    public async Task DrawIsDeliveredToBothAgentsAndReplayedAfterReconnect()
+    {
+        var battle = new Battle(new BattleConfig
+        {
+            InitialShips = [new(10, alice.PlayerId, new(2, 2), 0, 5),
+                            new(20, bob.PlayerId, new(2, 2), Math.PI, 5)],
+            MeteoriteSpawnPeriod = 1,
+            MeteoriteSpawns = [new(new(0, 5), 0)]
+        });
+        using var firstTick = HoldTick(battle, 1);
+        var game = Start(battle);
+        await firstTick.Entered.WaitAsync(Token);
+        using var a = await Connect(alice);
+        using var b = await Connect(bob);
+        await Task.WhenAll(a.Snapshot(0), b.Snapshot(0));
+        firstTick.Release();
+        var final = await game.Completion.WaitAsync(Token);
+        Assert.Equal(BattleStatus.Draw, final.Status);
+        var delivered = await Task.WhenAll(a.Finished("draw", "natural", final.Step), b.Finished("draw", "natural", final.Step));
+        Assert.All(delivered, snapshot => Assert.Equal(final.Ships, snapshot!.Ships));
+        using var reconnected = await Connect(bob);
+        Assert.Equal(final.Ships, (await reconnected.Finished("draw", "natural", final.Step))!.Ships);
+    }
+
+    [Fact]
+    public async Task FaultAfterPartialExecutionPublishesNoSnapshotAndKeepsAdmissionReceipt()
+    {
+        var battle = CreateBattle();
+        using var firstTick = HoldTick(battle, 1);
+        battle.EventRecorded += e =>
+        {
+            if (e.Kind == BattleEventKind.ShipPositionChanged)
+                throw new InvalidOperationException("test failure after moving the ship");
+        };
+        var game = Start(battle);
+        await firstTick.Entered.WaitAsync(Token);
+        using var a = await Connect(alice);
+        using var b = await Connect(bob);
+        await Task.WhenAll(a.Snapshot(0), b.Snapshot(0));
+        var id = await SendUntilAccepted(a, 0, Move);
+        firstTick.Release();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => game.Completion.WaitAsync(Token));
+        var delivered = await Task.WhenAll(a.Finished("faulted", "faulted", 1), b.Finished("faulted", "faulted", 1));
+        Assert.All(delivered, snapshot => Assert.Null(snapshot));
+        using var retry = await Connect(alice);
+        Assert.Null(await retry.Finished("faulted", "faulted", 1));
+        await retry.Reply(0, id, Move);
+        await retry.Receipt(0, id, "accepted");
     }
 
     [Fact]
@@ -230,7 +296,7 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
         {
             var id = Guid.NewGuid();
             await agent.Reply(0, id, []);
-            await agent.Receipt(0, id, "Rejected", ReplyReceipt.NotPublished);
+            await agent.Receipt(0, id, "rejected", ReplyReceipt.NotPublished);
         }
         firstTick.Release();
         await Task.WhenAll(a.Snapshot(0), b.Snapshot(0));
@@ -285,13 +351,13 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
         await SendUntilAccepted(a, 100, Move);
         var id = Guid.NewGuid();
         await b.Reply(100, id, [new { ShipId = 20, Kind = "Move" }]);
-        await b.Receipt(100, id, "RetryLater");
+        await b.Receipt(100, id, "retryLater");
         Assert.Empty(commandWorkers);
 
         tick.Release();
         Assert.True(await move.WaitAsync(Token));
         await b.Reply(100, id, [new { ShipId = 20, Kind = "Move" }]);
-        await b.Receipt(100, id, "Accepted");
+        await b.Receipt(100, id, "accepted");
         var updated = await a.Snapshot();
         await b.Snapshot(updated.Step);
         Assert.Equal(new Vector2D(3, 2), updated.Ships[0].Position);
@@ -306,25 +372,26 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
     {
         var battle = CreateBattle();
         var game = Start(battle);
-        sendGate = new SendGate(message => message.TryGetProperty("Status", out _));
+        sendGate = new SendGate(message => message.GetProperty("type").GetString() == "ordersReceipt");
         using var original = await Connect(alice, holdSend: true);
         await original.Snapshot(0);
         var id = Guid.NewGuid();
         await original.Reply(0, id, Move);
         var held = await sendGate.Entered.WaitAsync(Token);
-        Assert.Equal("Accepted", held.GetProperty("Status").GetString());
+        Assert.Equal("accepted", held.GetProperty("status").GetString());
         original.Socket.Abort();
-        if (closeBattle)
-            await game.StopAsync().WaitAsync(Token);
+        BattleSnapshot? final = closeBattle ? await game.StopAsync().WaitAsync(Token) : null;
 
         using var replacement = await Connect(server.Login("alice", "pw"));
-        if (!closeBattle)
+        if (final is null)
             await replacement.Snapshot(0);
+        else
+            Assert.Equal(final.Ships, (await replacement.Finished("stopped", "stopped", final.Step))!.Ships);
         await replacement.Reply(0, id, Move);
-        await replacement.Receipt(0, id, "Accepted");
+        await replacement.Receipt(0, id, "accepted");
         await sendGate.Cancelled.WaitAsync(Token);
         await replacement.Reply(0, id, [new { ShipId = 10, Kind = "Fire" }]);
-        await replacement.Receipt(0, id, "Rejected", ReplyReceipt.MessageIdConflict);
+        await replacement.Receipt(0, id, "rejected", ReplyReceipt.MessageIdConflict);
         if (closeBattle)
             await Reject(replacement, 0, ReplyReceipt.BattleClosed);
         await game.StopAsync().WaitAsync(Token);
@@ -336,19 +403,68 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
     public async Task NewConnectionReplacesThePreviousSocketForTheSamePlayerAndBattle()
     {
         Start(CreateBattle());
-        using var original = await Connect(alice);
+        receiveGate = new ReceiveGate();
+        using var original = await Connect(alice, holdReceive: true);
         await original.Snapshot(0);
-        using var replacement = await Connect(alice);
-        await replacement.Snapshot(0);
-        await original.ExpectDisconnected();
-        await SendUntilAccepted(replacement, 0, Move);
+        var staleId = Guid.NewGuid();
+        await original.Reply(0, staleId, Move);
+        await receiveGate.Entered.WaitAsync(Token);
+        try
+        {
+            using var replacement = await Connect(alice);
+            await replacement.Snapshot(0);
+            receiveGate.Release();
+            await SendUntilAccepted(replacement, 0, []);
+            await original.ExpectDisconnected();
+            await Reject(replacement, 0, ReplyReceipt.AlreadyReplied, orders: Move);
+        }
+        finally
+        {
+            receiveGate.Release();
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentAttachmentsRetireBothSupersededConnections()
+    {
+        var original = snapshots.Attach(BattleId, alice.PlayerId);
+        var first = new TaskCompletionSource<AgentConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource<AgentConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (original.AdmissionGate)
+        {
+            QueueAttachment(first);
+            QueueAttachment(second);
+        }
+
+        var replacements = await Task.WhenAll(first.Task, second.Task).WaitAsync(Token);
+        Assert.True(original.Ended.IsCompletedSuccessfully);
+        var current = Assert.Single(replacements, connection => !connection.Ended.IsCompleted);
+        foreach (var replaced in replacements.Where(connection => connection != current).Append(original))
+        {
+            Assert.True(replaced.Ended.IsCompletedSuccessfully);
+            snapshots.Detach(BattleId, alice.PlayerId, replaced);
+        }
+        var snapshot = CreateBattle().GetSnapshot();
+        snapshots.Enqueue(new BattleSnapshotRequest(BattleId, alice.PlayerId, bob.PlayerId, snapshot));
+        Assert.Same(snapshot, Assert.IsType<SnapshotMessage>(await current.Outgoing.ReadAsync(Token)).Snapshot);
+
+        void QueueAttachment(TaskCompletionSource<AgentConnection> result)
+        {
+            var thread = new Thread(() => result.SetResult(snapshots.Attach(BattleId, alice.PlayerId)))
+            {
+                IsBackground = true
+            };
+            thread.Start();
+            Assert.True(SpinWait.SpinUntil(() => (thread.ThreadState & ThreadState.WaitSleepJoin) != 0,
+                TimeSpan.FromSeconds(5)));
+        }
     }
 
     [Fact]
     public async Task SlowSocketWithFullQueueDisconnectsAndRecoversTheStillOpenSnapshot()
     {
         var game = Start(CreateBattle(), worker: 0);
-        sendGate = new SendGate(message => message.TryGetProperty("Snapshot", out _));
+        sendGate = new SendGate(message => message.TryGetProperty("snapshot", out _));
         using var slow = await Connect(alice, holdSend: true);
         await sendGate.Entered.WaitAsync(Token);
 
@@ -369,7 +485,7 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
         using var retry = await Connect(alice);
         Assert.Equal(new Vector2D(2, 2), (await retry.Snapshot(0)).Ships[0].Position);
         await retry.Reply(0, id, Move);
-        await retry.Receipt(0, id, "Accepted");
+        await retry.Receipt(0, id, "accepted");
         Assert.Equal(new Vector2D(3, 2), (await game.StopAsync().WaitAsync(Token)).Ships[0].Position);
     }
 
@@ -457,11 +573,13 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
         }
     }
 
-    private Uri Address(int id, bool holdSend = false)
+    private Uri Address(int id, bool holdSend = false, bool holdReceive = false)
     {
         var address = new UriBuilder(app.Urls.Single()) { Scheme = "ws", Path = $"/ws/battles/{id}" };
         if (holdSend)
             address.Query = "holdSend=1";
+        if (holdReceive)
+            address.Query = "holdReceive=1";
         return address.Uri;
     }
 
@@ -476,8 +594,8 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
         Assert.Equal(expected, socket.HttpStatusCode);
     }
 
-    private async Task<Agent> Connect(AuthSession session, int target = BattleId, bool holdSend = false) =>
-        await Agent.Connect(Address(target, holdSend), session, target, Token);
+    private Task<Agent> Connect(AuthSession session, int target = BattleId, bool holdSend = false, bool holdReceive = false) =>
+        Agent.Connect(Address(target, holdSend, holdReceive), session, target, Token);
 
     private async Task Invalid(string text, WebSocketCloseStatus status = WebSocketCloseStatus.PolicyViolation,
         WebSocketMessageType type = WebSocketMessageType.Text, bool end = true)
@@ -494,9 +612,9 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
         while (true)
         {
             await agent.Reply(step, id, orders);
-            if (await agent.ReadStatus(step, id) == "Accepted")
+            if (await agent.ReadStatus(step, id) == "accepted")
                 return id;
-            Assert.Equal("RetryLater", agent.LastReceipt.GetProperty("Status").GetString());
+            Assert.Equal("retryLater", agent.LastReceipt.GetProperty("status").GetString());
             await Task.Yield();
         }
     }
@@ -505,7 +623,7 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
     {
         var id = Guid.NewGuid();
         await agent.Reply(step, id, orders ?? []);
-        await agent.Receipt(step, id, "Rejected", reason, expected);
+        await agent.Receipt(step, id, "rejected", reason, expected);
     }
 
     private sealed class Agent(ClientWebSocket socket, int battleId, CancellationToken token) : IDisposable
@@ -536,8 +654,8 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
         public Task Reply(int step, Guid id, object[] orders) =>
             socket.SendAsync(JsonSerializer.SerializeToUtf8Bytes(new
             {
-                BattleId = battleId, ReplyToStep = step, MessageId = id, Orders = orders
-            }), WebSocketMessageType.Text, true, token);
+                Type = "orders", BattleId = battleId, ReplyToStep = step, MessageId = id, Orders = orders
+            }, Json), WebSocketMessageType.Text, true, token);
 
         private async Task<JsonElement> Read()
         {
@@ -555,11 +673,24 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
         public async Task<BattleSnapshot> Snapshot(int? step = null)
         {
             var root = messages.TryDequeue(out var saved) ? saved : await Read();
-            var snapshot = root.GetProperty("Snapshot").Deserialize<BattleSnapshot>(Json)!;
-            Assert.Equal(battleId, root.GetProperty("BattleId").GetInt32());
-            Assert.Equal(step ?? snapshot.Step, root.GetProperty("Step").GetInt32());
+            Assert.Equal("battleSnapshot", root.GetProperty("type").GetString());
+            var snapshot = root.GetProperty("snapshot").Deserialize<BattleSnapshot>(Json)!;
+            Assert.Equal(battleId, root.GetProperty("battleId").GetInt32());
+            Assert.Equal(step ?? snapshot.Step, root.GetProperty("step").GetInt32());
             Assert.Equal(step ?? snapshot.Step, snapshot.Step);
             return snapshot;
+        }
+
+        public async Task<BattleSnapshot?> Finished(string status, string reason, int step, int? winner = null)
+        {
+            var root = messages.TryDequeue(out var saved) ? saved : await Read();
+            Assert.Equal("battleFinished", root.GetProperty("type").GetString());
+            Assert.Equal(battleId, root.GetProperty("battleId").GetInt32());
+            Assert.Equal(step, root.GetProperty("step").GetInt32());
+            Assert.Equal(status, root.GetProperty("status").GetString());
+            Assert.Equal(reason, root.GetProperty("reason").GetString());
+            Assert.Equal(winner, root.GetProperty("winnerPlayerId").Deserialize<int?>());
+            return root.GetProperty("snapshot").Deserialize<BattleSnapshot>(Json);
         }
 
         public async Task<string> ReadStatus(int step, Guid id)
@@ -567,26 +698,26 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
             while (true)
             {
                 var root = await Read();
-                if (root.TryGetProperty("Snapshot", out _))
+                if (root.GetProperty("type").GetString() != "ordersReceipt")
                 {
                     messages.Enqueue(root);
                     continue;
                 }
-                Assert.Equal(battleId, root.GetProperty("BattleId").GetInt32());
-                Assert.Equal(step, root.GetProperty("ReplyToStep").GetInt32());
-                Assert.Equal(id, root.GetProperty("MessageId").GetGuid());
+                Assert.Equal(battleId, root.GetProperty("battleId").GetInt32());
+                Assert.Equal(step, root.GetProperty("replyToStep").GetInt32());
+                Assert.Equal(id, root.GetProperty("messageId").GetGuid());
                 LastReceipt = root;
-                return root.GetProperty("Status").GetString()!;
+                return root.GetProperty("status").GetString()!;
             }
         }
 
         public async Task Receipt(int step, Guid id, string status, ReplyReceipt? reason = null, int? expected = null)
         {
             Assert.Equal(status, await ReadStatus(step, id));
-            Assert.Equal(reason?.ToString(),
-                LastReceipt.TryGetProperty("Reason", out var value) ? value.GetString() : null);
+            Assert.Equal(reason is { } rejection ? JsonNamingPolicy.CamelCase.ConvertName(rejection.ToString()) : null,
+                LastReceipt.TryGetProperty("reason", out var value) ? value.GetString() : null);
             Assert.Equal(expected,
-                LastReceipt.TryGetProperty("ExpectedReplyToStep", out var actual) ? actual.GetInt32() : null);
+                LastReceipt.TryGetProperty("expectedReplyToStep", out var actual) ? actual.GetInt32() : null);
         }
 
         public async Task ExpectClose(WebSocketCloseStatus status)
@@ -625,13 +756,27 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
         }
     }
 
-    private sealed class GatedWebSocketFeature(IHttpWebSocketFeature inner, SendGate gate) : IHttpWebSocketFeature
+    private sealed class ReceiveGate
     {
-        public bool IsWebSocketRequest => inner.IsWebSocketRequest;
-        public async Task<WebSocket> AcceptAsync(WebSocketAcceptContext context) => new GatedSocket(await inner.AcceptAsync(context), gate);
+        private readonly TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task Entered => entered.Task;
+        public void Release() => released.TrySetResult();
+
+        public Task Hold()
+        {
+            entered.TrySetResult();
+            return released.Task;
+        }
     }
 
-    private sealed class GatedSocket(WebSocket inner, SendGate gate) : WebSocket
+    private sealed class GatedWebSocketFeature(IHttpWebSocketFeature inner, SendGate? sending, ReceiveGate? receiving) : IHttpWebSocketFeature
+    {
+        public bool IsWebSocketRequest => inner.IsWebSocketRequest;
+        public async Task<WebSocket> AcceptAsync(WebSocketAcceptContext context) => new GatedSocket(await inner.AcceptAsync(context), sending, receiving);
+    }
+
+    private sealed class GatedSocket(WebSocket inner, SendGate? sending, ReceiveGate? receiving) : WebSocket
     {
         public override WebSocketCloseStatus? CloseStatus => inner.CloseStatus;
         public override string? CloseStatusDescription => inner.CloseStatusDescription;
@@ -645,13 +790,19 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
             inner.CloseOutputAsync(status, description, token);
         public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken token) =>
             inner.ReceiveAsync(buffer, token);
-        public override ValueTask<ValueWebSocketReceiveResult> ReceiveAsync(Memory<byte> buffer, CancellationToken token) =>
-            inner.ReceiveAsync(buffer, token);
+        public override async ValueTask<ValueWebSocketReceiveResult> ReceiveAsync(Memory<byte> buffer, CancellationToken token)
+        {
+            var frame = await inner.ReceiveAsync(buffer, token);
+            if (receiving is not null)
+                await receiving.Hold();
+            return frame;
+        }
         public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType type, bool end, CancellationToken token) =>
             SendAsync(buffer.AsMemory(), type, end, token).AsTask();
         public override async ValueTask SendAsync(ReadOnlyMemory<byte> buffer, WebSocketMessageType type, bool end, CancellationToken token)
         {
-            await gate.BeforeSend(buffer, token);
+            if (sending is not null)
+                await sending.BeforeSend(buffer, token);
             await inner.SendAsync(buffer, type, end, token);
         }
     }
