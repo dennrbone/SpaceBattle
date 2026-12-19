@@ -339,16 +339,16 @@ public sealed partial class BattleSchedulerTests
             var draining = game.VacateAsync(source, target);
             await holdRoute.Entered;
             var id = Guid.NewGuid();
-            Assert.Equal(ReplyReceipt.Accepted, game.Receive(1, 100, id, [BattleOrder.Move(1, 10)]));
+            Assert.Equal(ReplyReceipt.Accepted, game.Receive(1, 100, id, [BattleOrder.Move(1, 10)], out _));
             clock.Advance(ReplyTimeout)();
             Assert.False(draining.IsCompleted);
-            Assert.Equal(ReplyReceipt.BattleClosed, game.Receive(2, 100, Guid.NewGuid(), []));
+            Assert.Equal(ReplyReceipt.BattleClosed, game.Receive(2, 100, Guid.NewGuid(), [], out _));
             holdRoute.Release();
 
             await draining.WaitAsync(Timeout);
             Assert.Equal("source", await owner.Task.WaitAsync(Timeout));
             Assert.Equal(110, (await game.Completion.WaitAsync(Timeout)).Step);
-            Assert.Equal(ReplyReceipt.Accepted, game.Receive(1, 100, id, [BattleOrder.Move(1, 10)]));
+            Assert.Equal(ReplyReceipt.Accepted, game.Receive(1, 100, id, [BattleOrder.Move(1, 10)], out _));
             Assert.False(sink.HasSnapshot(1));
         }
         finally

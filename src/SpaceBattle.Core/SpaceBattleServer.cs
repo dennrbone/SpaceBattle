@@ -1,13 +1,15 @@
+using System.Collections.Concurrent;
+
 namespace SpaceBattle.Core;
 
-public sealed class SpaceBattleServer
+public sealed partial class SpaceBattleServer
 {
     private readonly IProgramRuntime runtime;
     private readonly IRatingCalculator ratingCalculator;
     private readonly IRatingGapPolicy ratingGapPolicy;
     private readonly Dictionary<int, PlayerRecord> players = new();
     private readonly Dictionary<string, int> playerIdsByLogin = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<Guid, AuthSession> sessions = new();
+    private readonly ConcurrentDictionary<Guid, AuthSession> sessions = new();
     private readonly Dictionary<int, ProgramVersion> programVersions = new();
     private readonly Dictionary<string, RuleSet> ruleSets = new(StringComparer.Ordinal);
     private readonly Dictionary<int, HashSet<string>> selectedRules = new();
@@ -70,7 +72,7 @@ public sealed class SpaceBattleServer
             throw new UnauthorizedAccessException("Invalid login or password.");
 
         var session = new AuthSession(Guid.NewGuid(), playerId, players[playerId].Login);
-        sessions.Add(session.Token, session);
+        sessions[session.Token] = session;
         return session;
     }
 

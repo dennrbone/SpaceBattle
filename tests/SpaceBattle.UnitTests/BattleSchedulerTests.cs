@@ -390,11 +390,11 @@ public sealed partial class BattleSchedulerTests
             await sink.Next(1);
             await boundary.Entered;
             await Routed(); // initial registration
-            Assert.Equal(ReplyReceipt.Accepted, proxy.Receive(1, 0, Guid.NewGuid(), [BattleOrder.Move(1, 10)]));
+            Assert.Equal(ReplyReceipt.Accepted, proxy.Receive(1, 0, Guid.NewGuid(), [BattleOrder.Move(1, 10)], out _));
             await Routed(); // first packet has been delivered to the owner mailbox
             var transfer = proxy.MoveToAsync(1);
             await Routed();
-            Assert.Equal(ReplyReceipt.Accepted, proxy.Receive(2, 0, Guid.NewGuid(), [BattleOrder.Move(2, 20)]));
+            Assert.Equal(ReplyReceipt.Accepted, proxy.Receive(2, 0, Guid.NewGuid(), [BattleOrder.Move(2, 20)], out _));
             await Routed(); // second packet is still buffered because the source hasn't yielded
             Assert.Empty(commands);
             Assert.False(transfer.IsCompleted);
@@ -455,9 +455,9 @@ public sealed partial class BattleSchedulerTests
         try
         {
             await beforeSecondQuantum.Entered;
-            Assert.Equal(ReplyReceipt.Accepted, proxy.Receive(1, 0, Guid.NewGuid(), [BattleOrder.Move(1, 10)]));
+            Assert.Equal(ReplyReceipt.Accepted, proxy.Receive(1, 0, Guid.NewGuid(), [BattleOrder.Move(1, 10)], out _));
             await beforeDelivery.Entered;
-            Assert.Equal(ReplyReceipt.Accepted, proxy.Receive(2, 0, Guid.NewGuid(), []));
+            Assert.Equal(ReplyReceipt.Accepted, proxy.Receive(2, 0, Guid.NewGuid(), [], out _));
             beforeSecondQuantum.Release();
             await yielded.Task.WaitAsync(Timeout);
             Assert.Equal(0, battle.Step);
@@ -482,7 +482,7 @@ public sealed partial class BattleSchedulerTests
             await proxy.StopAsync().WaitAsync(Timeout);
         }
 
-        Assert.Equal(ReplyReceipt.BattleClosed, proxy.Receive(1, 1, Guid.NewGuid(), []));
+        Assert.Equal(ReplyReceipt.BattleClosed, proxy.Receive(1, 1, Guid.NewGuid(), [], out _));
         Assert.False(sink.HasSnapshot(1));
     }
 

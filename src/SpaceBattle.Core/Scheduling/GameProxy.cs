@@ -23,10 +23,12 @@ public sealed class GameProxy
     private readonly TaskCompletionSource<BattleSnapshot> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private BattleScheduleServices? services;
     private BattleCycle? cycle;
+    private BattleSnapshotRequest? openRequest;
     private BattleDispatchThread? owner;
     private Transfer? transfer;
     private ITimer? waitingTimer;
     private long waitingSince;
+    private int completedStep;
     private bool routeQueued;
     private bool queued;
     private bool running;
@@ -41,6 +43,7 @@ public sealed class GameProxy
         this.services = services;
         this.pendingPacketCapacity = pendingPacketCapacity;
         cycle = new BattleCycle(battle);
+        completedStep = battle.Step;
         endReason = battle.Status != BattleStatus.InProgress ? BattleEndReason.Natural : null;
     }
 
@@ -63,10 +66,22 @@ public sealed class GameProxy
             RequestRoute();
     }
 
-    internal ReplyReceipt Receive(int playerId, int replyToStep, Guid messageId, IReadOnlyList<BattleOrder> orders)
+    internal bool IsParticipant(int playerId) => receipts.IsParticipant(playerId);
+
+    internal Task<BattleFinished>? ObserveFinish(int playerId) => receipts.ObserveFinish(playerId);
+
+    internal BattleSnapshotRequest? ReadOpenRequest()
+    {
+        lock (gate)
+            return openRequest;
+    }
+
+    internal ReplyReceipt Receive(int playerId, int replyToStep, Guid messageId, IReadOnlyList<BattleOrder> orders,
+        out int? expectedReplyToStep)
     {
         lock (gate)
         {
+            expectedReplyToStep = null;
             if (receipts.Check(playerId, replyToStep, messageId, orders) is { } known)
                 return known;
             if (waitingTimer is not null && ReplyTimeRemaining() <= TimeSpan.Zero)
@@ -77,7 +92,10 @@ public sealed class GameProxy
             var active = cycle!;
             var generation = active.CheckStep(replyToStep);
             if (generation != ReplyReceipt.Accepted)
+            {
+                expectedReplyToStep = active.OpenStep;
                 return generation;
+            }
             if (active.HasReplied(playerId))
                 return ReplyReceipt.AlreadyReplied;
             var count = orders.Count;
@@ -222,7 +240,7 @@ public sealed class GameProxy
             if (cycle is { } finished)
             {
                 var result = finished.Battle.GetSnapshot();
-                ReleaseBattle();
+                ReleaseBattle(result);
                 completion.SetResult(result);
             }
             return;
@@ -255,8 +273,10 @@ public sealed class GameProxy
                 if (!Stopping && active.OpenStep is null)
                 {
                     var snapshot = active.Battle.GetSnapshot();
-                    services!.Snapshots.Enqueue(new BattleSnapshotRequest(battleId, receipts.Player1Id, receipts.Player2Id, snapshot));
+                    var request = new BattleSnapshotRequest(battleId, receipts.Player1Id, receipts.Player2Id, snapshot);
+                    services!.Snapshots.Enqueue(request);
                     active.Open(snapshot.Step);
+                    openRequest = request;
                     running = false;
                     ScheduleReady();
                     return;
@@ -271,7 +291,10 @@ public sealed class GameProxy
             active.Execute(packets, advance);
             lock (gate)
             {
+                completedStep = active.Battle.Step;
                 active.FinishQuantum(advance, close);
+                if (close)
+                    openRequest = null;
                 if (active.Battle.Status != BattleStatus.InProgress)
                     StopAccepting(BattleEndReason.Natural);
                 else if (!Stopping && !active.IsReady)
@@ -285,10 +308,11 @@ public sealed class GameProxy
             lock (gate)
             {
                 running = false;
+                endReason = BattleEndReason.Faulted;
                 StopAccepting(BattleEndReason.Faulted);
                 incoming.Clear();
                 mailbox.Clear();
-                ReleaseBattle();
+                ReleaseBattle(null);
                 completion.SetException(error);
             }
         }
@@ -334,6 +358,7 @@ public sealed class GameProxy
     private void StopAccepting(BattleEndReason reason)
     {
         endReason ??= reason;
+        openRequest = null;
         CancelWait();
         CancelTransfer();
     }
@@ -344,13 +369,14 @@ public sealed class GameProxy
         transfer = null;
     }
 
-    private void ReleaseBattle()
+    private void ReleaseBattle(BattleSnapshot? snapshot)
     {
         cycle = null;
         owner = null;
         var host = services!;
         Volatile.Write(ref services, null);
         host.RememberClosed(battleId, receipts);
+        receipts.Finish(new BattleFinished(battleId, completedStep, snapshot, endReason!.Value));
     }
 
     private sealed record Transfer(BattleDispatchThread Target)
