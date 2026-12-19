@@ -5,6 +5,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="SpaceBattle.UnitTests" />
     <ProjectReference Include="../SpaceBattle.WebSockets/SpaceBattle.WebSockets.csproj" />
   </ItemGroup>
 </Project>

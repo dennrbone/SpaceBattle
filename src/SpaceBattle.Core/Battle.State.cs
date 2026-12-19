@@ -1,0 +1,121 @@
+using System.Text.Json;
+
+namespace SpaceBattle.Core;
+
+public sealed partial class Battle
+{
+    internal BattleState Capture()
+    {
+        var rules = config.RuleConfigs is null
+            ? new Dictionary<string, string>(StringComparer.Ordinal)
+            : new Dictionary<string, string>(config.RuleConfigs, StringComparer.Ordinal);
+        foreach (var rule in new[] { "Movement", "StraightMove", "RotateClockwise", "RotateCounterClockwise", "Fire", "Collisions.Ship" })
+            rules[rule] = JsonSerializer.Serialize(scope.Resolve<string[]>($"{rule}.config"));
+
+        var settings = config with
+        {
+            RuleConfigs = rules,
+            MovementJson = rules["Movement"],
+            CollisionStrategies = null,
+            InitialShips = config.InitialShips.ToArray(),
+            MeteoriteSpawns = config.MeteoriteSpawns.ToArray()
+        };
+        return new BattleState(settings, config.CollisionStrategies?.Keys.Order(StringComparer.Ordinal).ToArray() ?? [],
+            step, Status, WinnerPlayerId, nextObjectId, meteoriteSpawnIndex,
+            ships.Values.Select(ship => new ShipState(ship.Id, ship.PlayerId, ship.Position, ship.Direction,
+                (double)ship.Item.GetValue("Speed"), (double)ship.Item.GetValue("BaseDirection"),
+                (int)ship.Item.GetValue("DirectionStep"), ship.Fuel, ship.Rockets, ship.IsTanker, ship.IsActive,
+                ((GameItem)ship.Item).TryGetValue("PendingRocket", out var pending) ? (PendingRocket?)pending : null)).ToArray(),
+            rockets.Select(rocket => new RocketState(rocket.Id, rocket.OwnerPlayerId, rocket.Position,
+                rocket.Direction, (double)rocket.Item.GetValue("Speed"))).ToArray(),
+            meteorites.Select(meteorite => new MeteoriteState(meteorite.Id, meteorite.Position,
+                meteorite.Direction, (double)meteorite.Item.GetValue("Speed"))).ToArray(),
+            orders.Select(OrderState.From).ToArray(), events.ToArray());
+    }
+
+    internal static Battle Restore(BattleState state, IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies)
+    {
+        GameState.Require(state.Config is not null && state.Config.InitialShips is not null && state.Config.MeteoriteSpawns is not null &&
+            state.Config.RuleConfigs is not null && state.CollisionStrategyKeys is not null && state.Ships is not null &&
+            state.Rockets is not null && state.Meteorites is not null && state.Orders is not null && state.Events is not null,
+            "Incomplete battle state.");
+        GameState.Require(state.Step >= 0 && state.NextObjectId > 0 && state.MeteoriteSpawnIndex >= 0 &&
+            state.MeteoriteSpawnIndex <= state.Step && Enum.IsDefined(state.Status) &&
+            (state.Status == BattleStatus.Won) == state.WinnerPlayerId.HasValue, "Invalid counters or result.");
+        foreach (var rule in new[] { "Movement", "StraightMove", "RotateClockwise", "RotateCounterClockwise", "Fire", "Collisions.Ship" })
+            GameState.Require(state.Config!.RuleConfigs!.ContainsKey(rule), $"Missing rule '{rule}'.");
+
+        GameState.Require(state.Config!.MovementJson == state.Config.RuleConfigs!["Movement"] &&
+            double.IsFinite(state.Config.ShipSpeed) && double.IsFinite(state.Config.RocketSpeed) &&
+            double.IsFinite(state.Config.MeteoriteSpeed) && double.IsFinite(state.Config.RotationStepRadians) &&
+            state.Config.InitialShips.All(ship => ship is not null && double.IsFinite(ship.Direction) &&
+                (ship.Speed is null || double.IsFinite(ship.Speed.Value))) &&
+            state.Config.MeteoriteSpawns.All(spawn => spawn is not null && double.IsFinite(spawn.Direction)),
+            "Invalid battle configuration.");
+
+        var factories = new Dictionary<string, Func<IReadOnlyList<Ship>, ICommand>>(StringComparer.Ordinal);
+        foreach (var key in state.CollisionStrategyKeys!)
+        {
+            if (string.IsNullOrEmpty(key) || strategies is null || !strategies.TryGetValue(key, out var factory) ||
+                !factories.TryAdd(key, factory))
+                throw new InvalidDataException($"Collision strategy '{key}' is unavailable.");
+        }
+
+        var battle = new Battle(state.Config! with { CollisionStrategies = factories })
+        {
+            step = state.Step,
+            Status = state.Status,
+            WinnerPlayerId = state.WinnerPlayerId,
+            nextObjectId = state.NextObjectId,
+            meteoriteSpawnIndex = state.MeteoriteSpawnIndex
+        };
+        battle.ships.Clear();
+        foreach (var saved in state.Ships!)
+        {
+            GameState.Require(saved is not null && battle.field.Contains(saved.Position.X, saved.Position.Y) &&
+                double.IsFinite(saved.BaseDirection) && double.IsFinite(saved.Direction) &&
+                double.IsFinite(saved.Speed) && saved.Speed >= 0, "Invalid ship state.");
+            var ship = new Ship(saved.Id, saved.PlayerId, saved.Position, saved.BaseDirection, saved.Speed,
+                saved.Fuel, saved.Rockets, saved.IsTanker) { IsActive = saved.IsActive };
+            ship.Item.SetValue("DirectionStep", saved.DirectionStep);
+            ship.Item.SetValue("Direction", saved.Direction);
+            if (saved.PendingRocket is { } pending)
+                ship.Item.SetValue("PendingRocket", pending);
+            battle.ships.Add(ship.Id, ship);
+        }
+
+        var ids = new HashSet<int>();
+        foreach (var saved in state.Rockets!)
+        {
+            GameState.Require(saved is not null, "Missing rocket state.");
+            ValidateMovingObject(saved.Id, saved.Position, saved.Direction, saved.Speed);
+            battle.rockets.Add(new Rocket(saved.Id, saved.OwnerPlayerId, saved.Position, saved.Direction, saved.Speed));
+        }
+        foreach (var saved in state.Meteorites!)
+        {
+            GameState.Require(saved is not null, "Missing meteorite state.");
+            ValidateMovingObject(saved.Id, saved.Position, saved.Direction, saved.Speed);
+            battle.meteorites.Add(new Meteorite(saved.Id, saved.Position, saved.Direction, saved.Speed));
+        }
+
+        foreach (var command in state.Orders!)
+        {
+            GameState.Require(command is not null, "Missing queued command.");
+            battle.orders.Enqueue(command.ToOrder());
+        }
+        battle.events.Clear();
+        foreach (var entry in state.Events!)
+        {
+            GameState.Require(entry is not null && Enum.IsDefined(entry.Kind) &&
+                (entry.RejectionReason is null || Enum.IsDefined(entry.RejectionReason.Value)), "Invalid battle event.");
+            battle.events.Add(entry);
+        }
+        return battle;
+
+        void ValidateMovingObject(int id, Vector2D position, double direction, double speed) =>
+            GameState.Require(id > 0 && id < state.NextObjectId && ids.Add(id) && battle.field.Contains(position.X, position.Y) &&
+                double.IsFinite(direction) && double.IsFinite(speed) && speed >= 0, "Invalid projectile or meteorite state.");
+    }
+
+    internal int PendingOrders => orders.Count;
+}

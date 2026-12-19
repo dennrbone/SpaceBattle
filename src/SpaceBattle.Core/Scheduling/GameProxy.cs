@@ -12,13 +12,13 @@ internal sealed record BattleScheduleServices(BattleDispatchThread Router, IBatt
     TimeProvider Clock, TimeSpan ReplyTimeout, Func<GameProxy, int, Task<bool>> RequestMove,
     Action<int, BattleReceipts> RememberClosed);
 
-public sealed class GameProxy
+public sealed partial class GameProxy
 {
     private readonly object gate = new();
     private readonly int battleId;
     private readonly int pendingPacketCapacity;
-    private readonly Queue<BattleOrder[]> incoming = new();
-    private readonly Queue<BattleOrder[]> mailbox = new();
+    private readonly Queue<QueuedPacket> incoming = new();
+    private readonly Queue<QueuedPacket> mailbox = new();
     private readonly BattleReceipts receipts;
     private readonly TaskCompletionSource<BattleSnapshot> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private BattleScheduleServices? services;
@@ -34,7 +34,7 @@ public sealed class GameProxy
     private bool running;
     private BattleEndReason? endReason;
 
-    internal GameProxy(int battleId, int player1Id, int player2Id, Battle battle, BattleDispatchThread owner,
+    internal GameProxy(int battleId, int player1Id, int player2Id, Battle battle, BattleDispatchThread? owner,
         BattleScheduleServices services, int pendingPacketCapacity)
     {
         this.battleId = battleId;
@@ -42,6 +42,7 @@ public sealed class GameProxy
         this.owner = owner;
         this.services = services;
         this.pendingPacketCapacity = pendingPacketCapacity;
+        replyTimeout = services.ReplyTimeout == Timeout.InfiniteTimeSpan ? null : services.ReplyTimeout;
         cycle = new BattleCycle(battle);
         completedStep = battle.Step;
         endReason = battle.Status != BattleStatus.InProgress ? BattleEndReason.Natural : null;
@@ -81,46 +82,70 @@ public sealed class GameProxy
     {
         lock (gate)
         {
-            expectedReplyToStep = null;
-            if (receipts.Check(playerId, replyToStep, messageId, orders) is { } known)
-                return known;
-            if (waitingTimer is not null && ReplyTimeRemaining() <= TimeSpan.Zero)
-                BeginStop(BattleEndReason.ReplyTimeout);
-            if (Stopping)
-                return ReplyReceipt.BattleClosed;
-
-            var active = cycle!;
-            var generation = active.CheckStep(replyToStep);
-            if (generation != ReplyReceipt.Accepted)
-            {
-                expectedReplyToStep = active.OpenStep;
-                return generation;
-            }
-            if (active.HasReplied(playerId))
-                return ReplyReceipt.AlreadyReplied;
-            var count = orders.Count;
-            if (count > Receiver.MaxOrdersPerReply)
-                return ReplyReceipt.TooManyOrders;
-            if (incoming.Count >= pendingPacketCapacity)
-                return ReplyReceipt.RetryLater;
-
-            var packet = new BattleOrder[count];
-            for (var index = 0; index < packet.Length; index++)
-            {
-                var order = orders[index];
-                if (order.PlayerId != playerId)
-                    return ReplyReceipt.WrongOrderPlayer;
-                packet[index] = order;
-            }
-
-            incoming.Enqueue(packet);
-            receipts.Accept(playerId, replyToStep, messageId, packet);
-            active.RecordReply(playerId);
-            if (active.BothReplied)
-                CancelWait();
-            RequestRoute();
-            return ReplyReceipt.Accepted;
+            var result = CheckPacket(playerId, replyToStep, messageId, orders, out expectedReplyToStep,
+                out var packet, durableAdmission: false);
+            if (packet is not null)
+                AcceptPacket(packet);
+            return result;
         }
+    }
+
+    private ReplyReceipt CheckPacket(int playerId, int replyToStep, Guid messageId, IReadOnlyList<BattleOrder> orders,
+        out int? expectedReplyToStep, out QueuedPacket? accepted, bool durableAdmission)
+    {
+        expectedReplyToStep = null;
+        accepted = null;
+        if (receipts.Check(playerId, replyToStep, messageId, orders) is { } known)
+            return known;
+        if (waitingTimer is not null && ReplyTimeRemaining() <= TimeSpan.Zero)
+            BeginStop(BattleEndReason.ReplyTimeout);
+        if (Stopping)
+            return ReplyReceipt.BattleClosed;
+        if (detached || managed && !durableAdmission)
+            return ReplyReceipt.RetryLater;
+
+        var active = cycle!;
+        var generation = active.CheckStep(replyToStep);
+        if (generation != ReplyReceipt.Accepted)
+        {
+            expectedReplyToStep = active.OpenStep;
+            return generation;
+        }
+        if (active.HasReplied(playerId))
+            return ReplyReceipt.AlreadyReplied;
+        var count = orders.Count;
+        if (count > Receiver.MaxOrdersPerReply)
+            return ReplyReceipt.TooManyOrders;
+        if (durableAdmission && messageId == Guid.Empty)
+            return ReplyReceipt.MessageIdConflict;
+        if (incoming.Count >= pendingPacketCapacity)
+            return ReplyReceipt.RetryLater;
+
+        var packet = new BattleOrder[count];
+        for (var index = 0; index < packet.Length; index++)
+        {
+            var order = orders[index];
+            if (order.PlayerId != playerId)
+                return ReplyReceipt.WrongOrderPlayer;
+            packet[index] = order;
+        }
+
+        accepted = new QueuedPacket(playerId, replyToStep, messageId, packet);
+        return ReplyReceipt.Accepted;
+    }
+
+    private void AcceptPacket(QueuedPacket packet)
+    {
+        incoming.Enqueue(packet);
+        receipts.Accept(packet);
+        cycle!.RecordReply(packet.PlayerId);
+        if (cycle.BothReplied)
+        {
+            CancelWait();
+            frozenWait = null;
+        }
+        if (pause is null)
+            RequestRoute();
     }
 
     /// <summary>Returns false if the battle closes, the worker retires, or another transfer is pending.</summary>
@@ -134,7 +159,7 @@ public sealed class GameProxy
     {
         lock (gate)
         {
-            if (Stopping || transfer is not null)
+            if (detached || Stopping || transfer is not null)
                 return Task.FromResult(false);
             if (owner == target)
                 return Task.FromResult(true);
@@ -166,7 +191,7 @@ public sealed class GameProxy
     internal (BattleDispatchThread? Owner, bool Ready, bool Waiting) ReadLoad()
     {
         lock (gate)
-            return (owner, queued, !Stopping && cycle!.IsReady == false);
+            return (owner, queued, !Stopping && cycle is { IsReady: false });
     }
 
     private Task<bool> BeginTransfer(BattleDispatchThread target)
@@ -181,6 +206,9 @@ public sealed class GameProxy
     {
         lock (gate)
         {
+            if (detached)
+                return Completion;
+            Unfreeze();
             if (!Stopping)
                 BeginStop(BattleEndReason.Stopped);
             return Completion;
@@ -196,7 +224,7 @@ public sealed class GameProxy
     // All scheduling and admission state is protected by gate. Only the owner executes the core.
     private void RequestRoute()
     {
-        if (routeQueued)
+        if (routeQueued || services is null)
             return;
 
         routeQueued = true;
@@ -208,6 +236,8 @@ public sealed class GameProxy
         lock (gate)
         {
             routeQueued = false;
+            if (services is null)
+                return;
             if (transfer is { } move)
             {
                 if (running || queued)
@@ -218,6 +248,9 @@ public sealed class GameProxy
                 move.Completion.SetResult(true);
             }
 
+            if (PauseAtBoundary())
+                return;
+
             while (incoming.TryDequeue(out var packet))
                 mailbox.Enqueue(packet);
 
@@ -227,21 +260,36 @@ public sealed class GameProxy
 
     private void ScheduleReady()
     {
-        if (running || queued)
+        if (running || queued || services is null)
             return;
-        if (transfer is not null || incoming.Count != 0)
+        if (transfer is not null)
+        {
+            RequestRoute();
+            return;
+        }
+        if (PauseAtBoundary())
+            return;
+        if (incoming.Count != 0)
         {
             // A route may already have yielded to the old owner, even if the transfer was just canceled.
             RequestRoute();
             return;
         }
-        if (Stopping && mailbox.Count == 0)
+        if (Stopping && mailbox.Count == 0 && !cycle!.HasPendingOrders)
         {
             if (cycle is { } finished)
             {
-                var result = finished.Battle.GetSnapshot();
-                ReleaseBattle(result);
-                completion.SetResult(result);
+                if (endReason == BattleEndReason.Faulted)
+                {
+                    ReleaseBattle(null);
+                    completion.SetException(new InvalidOperationException("The restored battle ended with a fault."));
+                }
+                else
+                {
+                    var result = finished.Battle.GetSnapshot();
+                    ReleaseBattle(result);
+                    completion.SetResult(result);
+                }
             }
             return;
         }
@@ -262,7 +310,7 @@ public sealed class GameProxy
             lock (gate)
             {
                 queued = false;
-                if (transfer is not null || incoming.Count != 0)
+                if (transfer is not null || pause is not null || incoming.Count != 0)
                 {
                     RequestRoute();
                     return;
@@ -284,7 +332,7 @@ public sealed class GameProxy
 
                 advance = !Stopping && active.RemainingTicks > 0;
                 close = active.BothReplied;
-                packets = mailbox.ToArray();
+                packets = mailbox.Select(packet => packet.Orders).ToArray();
                 mailbox.Clear();
             }
 
@@ -318,18 +366,20 @@ public sealed class GameProxy
         }
     }
 
-    private void StartWait()
+    private void StartWait(TimeSpan? remaining = null)
     {
         var host = services!;
-        if (host.ReplyTimeout == Timeout.InfiniteTimeSpan)
+        var timeout = remaining ?? replyTimeout;
+        if (timeout is null)
             return;
 
+        waitingDuration = timeout.Value;
         waitingSince = host.Clock.GetTimestamp();
         waitingTimer = host.Clock.CreateTimer(static state => ((GameProxy)state!).OnWaitElapsed(), this,
-            host.ReplyTimeout, Timeout.InfiniteTimeSpan);
+            waitingDuration, Timeout.InfiniteTimeSpan);
     }
 
-    private TimeSpan ReplyTimeRemaining() => services!.ReplyTimeout - services.Clock.GetElapsedTime(waitingSince);
+    private TimeSpan ReplyTimeRemaining() => waitingDuration - services!.Clock.GetElapsedTime(waitingSince);
 
     private void OnWaitElapsed()
     {
@@ -371,7 +421,9 @@ public sealed class GameProxy
 
     private void ReleaseBattle(BattleSnapshot? snapshot)
     {
-        cycle = null;
+        if (!managed)
+            cycle = null;
+        pause?.TrySetResult();
         owner = null;
         var host = services!;
         Volatile.Write(ref services, null);

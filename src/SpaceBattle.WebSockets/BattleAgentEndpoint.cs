@@ -44,15 +44,15 @@ public static class BattleAgentEndpoint
     }
 
     public static IEndpointConventionBuilder MapBattleAgents(this IEndpointRouteBuilder routes,
-        SpaceBattleServer server, BattleScheduler scheduler, BattleAgentSnapshots snapshots)
+        SpaceBattleServer server, BattleScheduler scheduler, BattleAgentSnapshots snapshots, Func<int, int, Uri?>? reconnect = null)
     {
         var stopping = routes.ServiceProvider.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping;
         return routes.MapGet("/ws/battles/{battleId:int}", (HttpContext context, int battleId) =>
-            HandleAsync(context, battleId, server, scheduler.Receiver, snapshots, stopping));
+            HandleAsync(context, battleId, server, scheduler.Receiver, snapshots, stopping, reconnect));
     }
 
     private static async Task HandleAsync(HttpContext context, int battleId, SpaceBattleServer server,
-        Receiver receiver, BattleAgentSnapshots snapshots, CancellationToken stopping)
+        Receiver receiver, BattleAgentSnapshots snapshots, CancellationToken stopping, Func<int, int, Uri?>? reconnect)
     {
         if (!context.WebSockets.IsWebSocketRequest)
         {
@@ -70,7 +70,9 @@ public static class BattleAgentEndpoint
         }
 
         var playerId = session.PlayerId;
-        if (receiver.GetBattleFinished(battleId, playerId) is not { } finished)
+        var moved = reconnect?.Invoke(battleId, playerId);
+        var finished = receiver.GetBattleFinished(battleId, playerId);
+        if (moved is null && finished is null)
         {
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             return;
@@ -81,7 +83,10 @@ public static class BattleAgentEndpoint
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, stopping);
         try
         {
-            if (receiver.GetOpenRequest(battleId, playerId) is { } open)
+            moved ??= reconnect?.Invoke(battleId, playerId);
+            if (moved is not null)
+                connection.EnqueueMove(new MovedMessage(battleId, moved));
+            else if (receiver.GetOpenRequest(battleId, playerId) is { } open)
                 connection.EnqueueSnapshot(open);
             await ExchangeAsync(socket, connection, receiver, playerId, battleId, finished, lifetime);
         }
@@ -100,9 +105,9 @@ public static class BattleAgentEndpoint
     }
 
     private static async Task ExchangeAsync(WebSocket socket, AgentConnection connection,
-        Receiver receiver, int playerId, int battleId, Task<BattleFinished> battleFinished, CancellationTokenSource lifetime)
+        Receiver receiver, int playerId, int battleId, Task<BattleFinished>? battleFinished, CancellationTokenSource lifetime)
     {
-        var notification = SendFinishedAsync(connection, battleFinished, lifetime.Token);
+        var notification = battleFinished is null ? Task.CompletedTask : SendFinishedAsync(connection, battleFinished, lifetime.Token);
         var send = SendAsync(socket, connection, lifetime.Token);
         var receive = ReceiveAsync(socket, connection, receiver, playerId, battleId, lifetime.Token);
         try
@@ -116,6 +121,13 @@ public static class BattleAgentEndpoint
                 finished = await Task.WhenAny(send, connection.Ended);
             }
             await finished;
+            if (finished == send && socket.State == WebSocketState.CloseSent)
+            {
+                // Canceling a pending socket read immediately would reset the connection
+                // before the peer can receive the move notification and closing frame.
+                lifetime.CancelAfter(TimeSpan.FromSeconds(5));
+                await receive;
+            }
         }
         finally
         {
@@ -144,6 +156,11 @@ public static class BattleAgentEndpoint
 
             var payload = JsonSerializer.SerializeToUtf8Bytes(message, Json);
             await socket.SendAsync(payload.AsMemory(), WebSocketMessageType.Text, true, cancellation);
+            if (message is MovedMessage)
+            {
+                await socket.CloseOutputAsync(WebSocketCloseStatus.EndpointUnavailable, "battleMoved", cancellation);
+                return;
+            }
         }
     }
 
@@ -161,15 +178,15 @@ public static class BattleAgentEndpoint
             }
 
             var orders = Array.ConvertAll(reply!.Orders, order => BattleOrder.FromAgent(playerId, order));
-            ReplyReceipt receipt;
-            int? expectedStep;
+            ValueTask<(ReplyReceipt Receipt, int? ExpectedStep)> pending;
             lock (connection.AdmissionGate)
             {
                 if (connection.Ended.IsCompleted)
                     return;
-                receipt = receiver.Receive(battleId, playerId, reply.ReplyToStep, reply.MessageId, orders,
-                    out expectedStep);
+                pending = receiver.ReceiveAsync(battleId, playerId, reply.ReplyToStep, reply.MessageId, orders);
             }
+            var (receipt, expectedStep) = pending.IsCompletedSuccessfully
+                ? pending.Result : await pending.AsTask().WaitAsync(cancellation);
             var (wireStatus, reason) = receipt switch
             {
                 ReplyReceipt.Accepted => ("accepted", (ReplyReceipt?)null),

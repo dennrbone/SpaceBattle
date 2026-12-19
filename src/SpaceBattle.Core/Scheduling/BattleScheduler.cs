@@ -72,6 +72,35 @@ public sealed class BattleScheduler : IDisposable
         }
     }
 
+    public GameProxy RestoreBattle(GameState state,
+        IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies = null)
+    {
+        var battle = state.Restore(strategies);
+        battle.ClaimForScheduling(restoring: true);
+        var proxy = new GameProxy(state.BattleId, state.Player1Id, state.Player2Id, battle,
+            owner: null, services, state.PacketCapacity);
+        proxy.Restore(state);
+
+        lock (lifecycle)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (games.ContainsKey(state.BattleId) || closed.ContainsKey(state.BattleId))
+                throw new InvalidOperationException("The battle ID is already registered.");
+
+            var owner = SelectWorker(state.BattleId, workers.Values.Where(worker => !worker.Draining).ToArray());
+            proxy.AssignRestoredOwner(owner.Dispatch);
+            games.TryAdd(state.BattleId, proxy);
+            return proxy;
+        }
+    }
+
+    public void Relinquish(int battleId, GameProxy game)
+    {
+        game.Detach();
+        games.TryRemove(new KeyValuePair<int, GameProxy>(battleId, game));
+        closed.TryRemove(battleId, out _);
+    }
+
     public int AddWorker()
     {
         lock (lifecycle)

@@ -39,6 +39,7 @@ public sealed record BattleConfig
     public ShipCollisionBehavior ShipCollisionBehavior { get; init; } = ShipCollisionBehavior.Destroy;
     public string? ShipCollisionRuleKey { get; init; }
     public IReadOnlyDictionary<string, string>? RuleConfigs { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
     public IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? CollisionStrategies { get; init; }
     public IReadOnlyList<ShipSpawn> InitialShips { get; init; } = [];
 }
