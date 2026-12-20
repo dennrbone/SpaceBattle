@@ -30,6 +30,10 @@ public sealed record GameState(int Version, int BattleId, int Player1Id, int Pla
         BattleScopeParent? scopeParent = null) =>
         Restore(null, scopeParent: scopeParent, versionedStrategies: versionedStrategies);
 
+    public Battle RestoreBattle(BattleScopeParent scopeParent,
+        IReadOnlyDictionary<string, CollisionStrategyRegistration>? versionedStrategies = null) =>
+        Restore(null, scopeParent: scopeParent, versionedStrategies: versionedStrategies);
+
     internal Battle Restore(IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies,
         Action<BattleScope>? configureScope = null, BattleScopeParent? scopeParent = null,
         IReadOnlyDictionary<string, CollisionStrategyRegistration>? versionedStrategies = null)
@@ -89,7 +93,7 @@ public sealed record GameState(int Version, int BattleId, int Player1Id, int Pla
             foreach (var order in packet!.Orders!)
             {
                 Require(order is not null && order.PlayerId == packet.PlayerId, "Invalid packet order.");
-                order.ToOrder();
+                order.ToOrder(restored);
             }
         }
         if (Cycle.OpenStep is int open)
@@ -126,18 +130,23 @@ public sealed record PacketState(int PlayerId, int ReplyToStep, Guid MessageId, 
         new(playerId, step, id, Array.ConvertAll(orders, OrderState.From));
 }
 
-public sealed record OrderState(string Key, int PlayerId, int ObjectId, int TankerShipId, int TransferAmount)
+public sealed record OrderState(string Key, int PlayerId, int ObjectId, int TankerShipId, int TransferAmount,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Parameters = null)
 {
     internal static OrderState From(BattleOrder order) =>
-        new($"Orders.{order.Kind}", order.PlayerId, order.ShipId, order.TankerShipId, order.TransferAmount);
+        new($"Orders.{order.Kind}", order.PlayerId, order.ShipId, order.TankerShipId, order.TransferAmount, order.Parameters);
 
-    internal BattleOrder ToOrder()
+    internal BattleOrder ToOrder(Battle battle)
     {
-        if (Key is null || !Key.StartsWith("Orders.", StringComparison.Ordinal) ||
-            !Enum.TryParse<BattleOrderKind>(Key.AsSpan(7), out var kind) || $"Orders.{kind}" != Key || !Enum.IsDefined(kind))
-            throw new InvalidDataException($"Unknown command key '{Key}'.");
-        return BattleOrder.FromAgent(PlayerId, new AgentOrder(ObjectId, kind, TankerShipId, TransferAmount));
+        GameState.Require(Key is not null && Key.StartsWith("Orders.", StringComparison.Ordinal), $"Invalid order key '{Key}'.");
+        var order = ToValidatedOrder();
+        GameState.Require(battle.Accepts(order), $"Unknown or invalid order '{Key}'.");
+        return order;
     }
+
+    // Called on the proxy only after validating all accepted packets and both FIFOs against this battle.
+    internal BattleOrder ToValidatedOrder() =>
+        new(PlayerId, ObjectId, Key["Orders.".Length..], TankerShipId, TransferAmount, Parameters);
 }
 
 public sealed record BattleState(BattleConfig Config, string[] CollisionStrategyKeys, int Step, BattleStatus Status,

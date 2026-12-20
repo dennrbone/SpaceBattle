@@ -1,7 +1,6 @@
 using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
-using System.Text.Json;
 
 namespace SpaceBattle.Core;
 
@@ -9,13 +8,21 @@ public sealed class BattleScope
 {
     public delegate object? Factory(BattleScope scope, object[] args);
 
-    private const string BuiltInVersion = "1";
     private static readonly ThreadLocal<BattleScope?> current = new();
-    private static readonly BattleScope shared = CreateShared();
+    private readonly Dictionary<string, RuleDefinition> rules = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, OrderDefinition> orders = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CommandSignature> signatures = new(StringComparer.Ordinal);
+    private readonly Dictionary<Type, ParameterCodec> codecs = [];
+    internal IReadOnlyDictionary<string, RuleDefinition> Rules => Shared.rules;
+    internal IReadOnlyDictionary<string, OrderDefinition> Orders => Shared.orders;
+    internal IReadOnlyDictionary<Type, ParameterCodec> Codecs => Shared.codecs;
+    private BattleScope Shared { get; }
+    internal Battle Owner { get; } = null!;
+    private bool frozen;
     private readonly Dictionary<string, Factory> factories = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> localVersions = new(StringComparer.Ordinal);
     private readonly ConditionalWeakTable<ICommand, CommandDescriptor> commandDescriptors = new();
-    private readonly BattleScopeParent parent = BattleScopeParent.Default;
+    private readonly BattleScopeParent parent = null!;
     private ImmutableDictionary<string, ScopeRegistration> observed = ImmutableDictionary<string, ScopeRegistration>.Empty;
     private ImmutableDictionary<string, ScopeRegistration> registrations = ImmutableDictionary<string, ScopeRegistration>.Empty;
     private BattleScopeState? savedState;
@@ -23,6 +30,7 @@ public sealed class BattleScope
 
     private BattleScope()
     {
+        Shared = this;
         Transactions = new GameTransactionManager();
     }
 
@@ -40,13 +48,15 @@ public sealed class BattleScope
     }
 
     internal BattleScope(BattleConfig config, Battlefield field, Action<BattleScope>? configure = null,
-        BattleScopeParent? scopeParent = null, BattleScopeState? restored = null, bool restoring = false)
+        BattleScopeParent? scopeParent = null, BattleScopeState? restored = null, bool restoring = false, Battle? owner = null)
     {
         Transactions = new GameTransactionManager(config.MaxTransactionLogEntries);
         parent = scopeParent ?? BattleScopeParent.Default;
+        Shared = parent.Shared;
+        Owner = owner!;
         if (restoring)
         {
-            GameState.Require(restored is null || restored.BuiltInVersion == BuiltInVersion, "Unsupported built-in Scope version.");
+            GameState.Require(restored is null || restored.BuiltInVersion == parent.BuiltInVersion, "Unsupported built-in Scope version.");
             registrations = parent.Restore(restored is null ? [] : restored.Shared, out observed);
         }
         else
@@ -71,34 +81,12 @@ public sealed class BattleScope
             ((IGameItem)args[0]).SetValue(nameof(IMovingObject.Position), destination);
         }));
 
-        var movementJson = config.MovementJson
-            ?? GetRuleJson(config, "Movement")
-            ?? ReadDefaultMovement(config.MovementFuelCost.HasValue);
-        var fireJson = GetRuleJson(config, "Fire")
-            ?? (config.RocketAmmoCost.HasValue
-                ? """["Commands.ConsumeRocket", "Commands.FireRocket"]"""
-                : """["Commands.FireRocket"]""");
-        var rotateCwJson = GetRuleJson(config, "RotateClockwise") ?? """["Commands.RotateClockwise"]""";
-        var rotateCcwJson = GetRuleJson(config, "RotateCounterClockwise") ?? """["Commands.RotateCounterClockwise"]""";
-        var straightMoveJson = GetRuleJson(config, "StraightMove") ?? """["Commands.Move"]""";
-        var refuelJson = GetRuleJson(config, "Refuel") ?? """["Commands.TransferFuel"]""";
-
         configuring = true;
         configure?.Invoke(this);
         configuring = false;
-        var movementOperations = LoadRuleOperations("Movement", movementJson, "Commands.", "Commands.Move", requireCompatibility: true);
-        var fireOperations = LoadRuleOperations("Fire", fireJson, "Commands.", "Commands.FireRocket");
-        var rotateCwOperations = LoadRuleOperations("RotateClockwise", rotateCwJson, "Commands.", "Commands.RotateClockwise");
-        var rotateCcwOperations = LoadRuleOperations("RotateCounterClockwise", rotateCcwJson, "Commands.", "Commands.RotateCounterClockwise");
-        var straightMoveOperations = LoadRuleOperations("StraightMove", straightMoveJson, "Commands.", "Commands.Move");
-        var refuelOperations = LoadRuleOperations("Refuel", refuelJson, "Commands.", "Commands.TransferFuel");
-
-        Register("Movement.config", (_, _) => movementOperations);
-        Register("Fire.config", (_, _) => fireOperations);
-        Register("RotateClockwise.config", (_, _) => rotateCwOperations);
-        Register("RotateCounterClockwise.config", (_, _) => rotateCcwOperations);
-        Register("StraightMove.config", (_, _) => straightMoveOperations);
-        Register("Refuel.config", (_, _) => refuelOperations);
+        StandardRules.RegisterLocal(this, config);
+        ValidateLocalRegistrations(restored);
+        RuleLoader.Load(this, config, restoring);
     }
 
     public T Resolve<T>(string key, params object?[] args)
@@ -119,6 +107,7 @@ public sealed class BattleScope
     }
 
     internal bool HasRegistration(string key) => IsRegistered(key, out _);
+    internal bool HasLocalFactory(string key) => factories.ContainsKey(key);
 
     internal bool TryGetCommandDescriptor(ICommand command, [NotNullWhen(true)] out CommandDescriptor? descriptor) =>
         commandDescriptors.TryGetValue(command, out descriptor);
@@ -141,10 +130,11 @@ public sealed class BattleScope
         {
             if (arg is IGameItem item)
                 targets.Add(BufferedGameItem.Unwrap(item));
-            else if (arg is FuelTransferRequest request)
-                (parameters ??= new Dictionary<string, object>(StringComparer.Ordinal))["transferAmount"] = request.Amount;
             else if (arg is not null)
-                (parameters ??= new Dictionary<string, object>(StringComparer.Ordinal))[$"arg{paramIndex++}"] = arg;
+            {
+                var (name, value) = ParameterCodec.Write(Codecs, arg, paramIndex++);
+                (parameters ??= new(StringComparer.Ordinal)).Add(name, value);
+            }
         }
 
         commandDescriptors.AddOrUpdate(command, new CommandDescriptor(Guid.NewGuid(), key, targets.ToArray(), parameters));
@@ -167,7 +157,7 @@ public sealed class BattleScope
     }
 
     internal BattleScopeState CaptureRegistrations() => savedState ??= new(
-        BuiltInVersion,
+        parent.BuiltInVersion,
         [.. registrations.Values.OrderBy(entry => entry.Key, StringComparer.Ordinal)
             .Select(entry => new ScopeRegistrationVersion(entry.Key, entry.Version))],
         [.. localVersions.OrderBy(entry => entry.Key, StringComparer.Ordinal)
@@ -196,29 +186,95 @@ public sealed class BattleScope
     internal void Register(string key, Factory factory, string? version = null) =>
         Resolve<ICommand>("Ioc.Register", key, factory, version).Execute();
 
-    internal void RegisterCommand(string key, Factory factory, string[] compatibleRules, string[] dependencies)
+    internal bool TryGetSignature(string key, [NotNullWhen(true)] out CommandSignature? signature)
     {
-        Register(key, factory);
-        foreach (var rule in compatibleRules)
-            Register($"RuleOperations.{rule}.{key}", (_, _) => true);
-        Register($"CommandDependencies.{key}", (_, _) => dependencies);
+        if (signatures.TryGetValue(key, out signature) || Shared.signatures.TryGetValue(key, out signature))
+            return true;
+        signature = registrations.ContainsKey(key) ? StandardRules.LegacyOperation(this, key) : null;
+        return signature is not null;
     }
 
-    internal void LoadCollisionRule(BattleConfig config)
+    public void RegisterCommand(string key, Func<BattleScope, object[], ICommand> factory, string[] compatibleRules, string[] dependencies,
+        Type[] arguments, string? version = null)
     {
-        var defaultKey = config.ShipCollisionRuleKey
-            ?? (config.ShipCollisionBehavior == ShipCollisionBehavior.Bounce
-                ? "Collisions.Ship.Bounce"
-                : "Collisions.Ship.Destroy");
-        var collisionJson = GetRuleJson(config, "Collisions.Ship")
-            ?? JsonSerializer.Serialize(new[] { defaultKey });
-        var operations = LoadRuleOperations("Collisions.Ship", collisionJson, "Collisions.Ship.", null);
-        Register("Collisions.Ship.config", (_, _) => operations);
-        Register("Collisions.Ship", (active, args) => new ActionCommand(() =>
+        ArgumentException.ThrowIfNullOrWhiteSpace(key);
+        if (!key.StartsWith("Commands.", StringComparison.Ordinal) || string.IsNullOrWhiteSpace(key["Commands.".Length..]))
+            throw new ArgumentException($"Invalid operation key '{key}'.");
+        RegisterOperation(key, factory, compatibleRules, dependencies, arguments, version);
+        foreach (var rule in compatibleRules)
+            Register($"RuleOperations.{rule}.{key}", (_, _) => true);
+        var metadata = signatures[key];
+        Register($"CommandDependencies.{key}", (_, _) => metadata.Dependencies.ToArray());
+    }
+
+    internal void RegisterOperation(string key, Func<BattleScope, object[], ICommand> factory, string[] compatibleRules,
+        string[] dependencies, Type[] arguments, string? version = null)
+    {
+        ArgumentNullException.ThrowIfNull(factory);
+        ArgumentNullException.ThrowIfNull(arguments);
+        foreach (var type in arguments)
+            ArgumentNullException.ThrowIfNull(type, key);
+        foreach (var name in compatibleRules.Concat(dependencies))
+            ArgumentException.ThrowIfNullOrWhiteSpace(name, key);
+        if (factories.ContainsKey(key))
+            throw new ArgumentException($"Duplicate command '{key}'.");
+        var signature = new CommandSignature([.. arguments], [.. compatibleRules], [.. dependencies]);
+        Register(key, (active, args) =>
         {
-            foreach (var key in active.Resolve<string[]>("Collisions.Ship.config"))
-                active.Resolve<ICommand>(key, args).Execute();
-        }));
+            CommandSignature.Check(key, signature.Arguments, args);
+            return factory(active, args);
+        }, version);
+        signatures.Add(key, signature);
+    }
+
+    public void RegisterParameter<T>(string name, Func<T, object> encode, Func<object, T> decode) where T : notnull
+    {
+        CheckSharedSetup();
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentNullException.ThrowIfNull(encode);
+        ArgumentNullException.ThrowIfNull(decode);
+        codecs.Add(typeof(T), new(name, value => encode((T)value), value => decode(value)));
+    }
+
+    public void RegisterRule(RuleDefinition rule)
+    {
+        CheckSharedSetup();
+        ArgumentNullException.ThrowIfNull(rule);
+        ArgumentException.ThrowIfNullOrWhiteSpace(rule.Key);
+        ArgumentNullException.ThrowIfNull(rule.DefaultJson);
+        ArgumentNullException.ThrowIfNull(rule.OverrideJson);
+        ArgumentNullException.ThrowIfNull(rule.Validate);
+        foreach (var name in rule.Dependencies.Concat(rule.Allowed).Concat(rule.Projections).Concat(rule.Required.Keys))
+            ArgumentException.ThrowIfNullOrWhiteSpace(name, rule.Key);
+        foreach (var type in rule.Arguments)
+            ArgumentNullException.ThrowIfNull(type, rule.Key);
+        if (factories.ContainsKey(rule.Key) || rule.Key.EndsWith(".config", StringComparison.Ordinal) ||
+            rule.Key.StartsWith("Orders.", StringComparison.Ordinal) || rule.Key.StartsWith("Commands.", StringComparison.Ordinal))
+            throw new ArgumentException($"Duplicate or reserved rule '{rule.Key}'.");
+        if (rule.Build is null && (rule.AllowEmpty || rule.Arguments.FirstOrDefault() != typeof(IGameItem) ||
+            rule.Arguments.SkipWhile(t => t == typeof(IGameItem)).Contains(typeof(IGameItem))))
+            throw new ArgumentException($"Rule '{rule.Key}' needs a non-empty macro with game objects before parameters.");
+        foreach (var (operation, count) in rule.Required)
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(count, $"{rule.Key}: {operation}");
+        rules.Add(rule.Key, rule);
+        Register(rule.Key, rule.Create);
+    }
+
+    public void RegisterOrder(OrderDefinition order)
+    {
+        CheckSharedSetup();
+        ArgumentNullException.ThrowIfNull(order);
+        ArgumentException.ThrowIfNullOrWhiteSpace(order.Id);
+        if (order.Id.Contains('.') || !orders.TryAdd(order.Id, order))
+            throw new ArgumentException($"Duplicate or invalid order '{order.Id}'.");
+        Register($"Orders.{order.Id}.Macro", order.CreateMacro);
+        Register($"Orders.{order.Id}", order.CreateCommand);
+    }
+
+    private void CheckSharedSetup()
+    {
+        if (parent is not null || frozen)
+            throw new InvalidOperationException("Register definitions while configuring the parent Scope.");
     }
 
     private bool IsRegistered(string key, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Factory? factory)
@@ -230,11 +286,13 @@ public sealed class BattleScope
             factory = registration.Factory;
             return true;
         }
-        return shared.factories.TryGetValue(key, out factory);
+        return Shared.factories.TryGetValue(key, out factory);
     }
 
     private void AddFactory(string key, Factory factory, string? version)
     {
+        if (frozen)
+            throw new InvalidOperationException("The shared Scope is immutable. Use BattleScopeParent.Update.");
         factories[key] = factory;
         if (configuring || version is not null)
         {
@@ -243,7 +301,7 @@ public sealed class BattleScope
         }
     }
 
-    private static BattleScope CreateShared()
+    internal static BattleScope CreateShared(Action<BattleScope>? configure)
     {
         var scope = new BattleScope();
         scope.factories["Ioc.Register"] = (active, args) =>
@@ -282,81 +340,30 @@ public sealed class BattleScope
                     commandArgs[i] = buffered[i];
                 for (var i = 0; i < extraCount; i++)
                     commandArgs[buffered.Count + i] = args[itemCount + i];
-                return operations.Select(key => active.Resolve<ICommand>(key, commandArgs)).ToArray();
+                return operations.Select(key =>
+                {
+                    if (active.Rules.TryGetValue(rule, out var definition) && definition.Projections.Contains(key))
+                    {
+                        active.TryGetSignature(key, out var signature);
+                        return active.Resolve<ICommand>(key, commandArgs[..signature!.Arguments.Length]);
+                    }
+                    return active.Resolve<ICommand>(key, commandArgs);
+                }).ToArray();
             }, active.Transactions);
             active.AttachCommandDescriptor(macro, new CommandDescriptor(
                 Guid.NewGuid(), "Commands.Macro", macro.Targets, Children: macro.ChildCommands));
             return macro;
         });
-        scope.Register("Movement", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "Movement"));
-        scope.Register("StraightMove", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "StraightMove"));
-        scope.Register("RotateClockwise", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "RotateClockwise"));
-        scope.Register("RotateCounterClockwise", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "RotateCounterClockwise"));
-        scope.Register("Fire", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "Fire"));
-        scope.Register("Refuel", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], args[1], args[2], "Refuel"));
+        StandardRules.Register(scope);
+        StandardOrders.Register(scope);
+        configure?.Invoke(scope);
+        foreach (var (key, signature) in scope.signatures)
+            foreach (var rule in signature.CompatibleRules)
+                if (!scope.rules.ContainsKey(rule))
+                    throw new ArgumentException($"Operation '{key}' declares unknown rule '{rule}'.");
+        foreach (var order in scope.orders.Values)
+            order.ValidateRegistration(scope.rules);
+        scope.frozen = true;
         return scope;
-    }
-
-    private static string? GetRuleJson(BattleConfig config, string ruleName) =>
-        config.RuleConfigs is not null && config.RuleConfigs.TryGetValue(ruleName, out var json) ? json : null;
-
-    private static string ReadDefaultMovement(bool withFuel)
-    {
-        var name = withFuel ? "MovementWithFuel" : "Movement";
-        using var stream = typeof(BattleScope).Assembly.GetManifestResourceStream($"SpaceBattle.Core.Rules.{name}.json")!;
-        using var reader = new StreamReader(stream);
-        return reader.ReadToEnd();
-    }
-
-    private string[] LoadRuleOperations(
-        string ruleName,
-        string json,
-        string requiredPrefix,
-        string? requiredCommand,
-        bool requireCompatibility = false)
-    {
-        string[] operations;
-        try
-        {
-            operations = JsonSerializer.Deserialize<string[]>(json) ?? [];
-        }
-        catch (JsonException error)
-        {
-            throw new FormatException($"{ruleName} must be a JSON array of operation keys. {error.Message}", error);
-        }
-
-        foreach (var key in operations)
-        {
-            if (key is null || !key.StartsWith(requiredPrefix, StringComparison.Ordinal) || !IsRegistered(key, out _))
-                throw new FormatException($"{ruleName} contains unknown operation '{key ?? "null"}'.");
-
-            if (requireCompatibility && !IsRegistered($"RuleOperations.{ruleName}.{key}", out _))
-                throw new FormatException($"{ruleName} does not allow operation '{key}'.");
-        }
-
-        if (requiredCommand is not null)
-        {
-            if (operations.Count(key => key == requiredCommand) != 1)
-                throw new FormatException($"{ruleName} must contain exactly one '{requiredCommand}' operation.");
-        }
-        else if (operations.Length == 0)
-        {
-            throw new FormatException($"{ruleName} must contain at least one operation.");
-        }
-
-        foreach (var key in operations)
-        {
-            var dependenciesKey = $"CommandDependencies.{key}";
-            if (!IsRegistered(dependenciesKey, out _))
-                continue;
-
-            foreach (var dependency in Resolve<string[]>(dependenciesKey))
-            {
-                if (!IsRegistered(dependency, out _))
-                    throw new FormatException($"{ruleName} operation '{key}' requires dependency '{dependency}'.");
-            }
-        }
-
-        return operations;
     }
 }

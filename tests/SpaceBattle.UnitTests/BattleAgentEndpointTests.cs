@@ -720,6 +720,13 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
                 LastReceipt.TryGetProperty("expectedReplyToStep", out var actual) ? actual.GetInt32() : null);
         }
 
+        public async Task Redirect(Uri target)
+        {
+            var root = await Read();
+            Assert.Equal("battleMoved", root.GetProperty("type").GetString());
+            Assert.Equal(target.AbsoluteUri, root.GetProperty("reconnect").GetString());
+        }
+
         public async Task ExpectClose(WebSocketCloseStatus status)
         {
             Assert.Equal(WebSocketMessageType.Close, (await socket.ReceiveAsync(buffer.AsMemory(), token)).MessageType);
@@ -735,6 +742,8 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
     private sealed class SendGate(Func<JsonElement, bool> predicate)
     {
         private readonly TaskCompletionSource<JsonElement> entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void Release() => released.TrySetResult();
         private readonly TaskCompletionSource cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task<JsonElement> Entered => entered.Task;
         public Task Cancelled => cancelled.Task;
@@ -747,7 +756,7 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
             entered.SetResult(message);
             try
             {
-                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                await released.Task.WaitAsync(token);
             }
             finally
             {

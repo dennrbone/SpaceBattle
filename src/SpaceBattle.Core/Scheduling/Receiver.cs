@@ -15,7 +15,8 @@ public enum ReplyReceipt
     NotPublished,
     AlreadyReplied,
     TooManyOrders,
-    MessageIdConflict
+    MessageIdConflict,
+    InvalidOrder
 }
 
 /// <summary>On a fault, Step is the last completed boundary and Snapshot is unavailable.</summary>
@@ -100,9 +101,24 @@ internal sealed class BattleReceipts(int player1Id, int player2Id)
         if (!accepted.TryGetValue((playerId, messageId), out var reply))
             return null;
 
-        return reply.ReplyToStep == replyToStep && reply.Orders.SequenceEqual(orders)
+        return reply.ReplyToStep == replyToStep && SameOrders(reply.Orders, orders)
             ? ReplyReceipt.Accepted
             : ReplyReceipt.MessageIdConflict;
+    }
+
+    // Enum-based clients historically sent the same identifier with different casing.
+    private static bool SameOrders(BattleOrder[] saved, IReadOnlyList<BattleOrder> received)
+    {
+        if (saved.Length != received.Count)
+            return false;
+        for (var i = 0; i < saved.Length; i++)
+        {
+            var current = received[i];
+            if (!string.Equals(saved[i].Kind, current.Kind, StringComparison.OrdinalIgnoreCase) ||
+                saved[i] != current with { Kind = saved[i].Kind })
+                return false;
+        }
+        return true;
     }
 
     public PacketState[] Capture() => inOrder.Select(packet => packet.Capture()).ToArray();
@@ -217,5 +233,5 @@ internal sealed record QueuedPacket(int PlayerId, int ReplyToStep, Guid MessageI
     internal PacketState Capture() => PacketState.From(PlayerId, ReplyToStep, MessageId, Orders);
 
     internal static QueuedPacket Restore(PacketState state) =>
-        new(state.PlayerId, state.ReplyToStep, state.MessageId, Array.ConvertAll(state.Orders, order => order.ToOrder()));
+        new(state.PlayerId, state.ReplyToStep, state.MessageId, Array.ConvertAll(state.Orders, order => order.ToValidatedOrder()));
 }

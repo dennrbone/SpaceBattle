@@ -340,14 +340,14 @@ public sealed class GameTransactionTests
                     new ShipSpawn(11, 1, new(1, 2), 0d, Fuel: 6, IsTanker: true)
                 ]
             },
-            scope => scope.Register("Commands.FailAfterTransfer", (_, args) => new ActionCommand(() =>
+            scope => scope.RegisterCommand("Commands.FailAfterTransfer", (_, args) => new ActionCommand(() =>
             {
                 var receiver = (IGameItem)args[0];
                 var tanker = (IGameItem)args[1];
                 Assert.Equal(4, receiver.GetValue("Fuel"));
                 Assert.Equal(3, tanker.GetValue("Fuel"));
                 throw new InsufficientFuelException();
-            })));
+            }), ["Refuel"], [], [typeof(IGameItem), typeof(IGameItem), typeof(FuelTransferRequest)]));
 
         var failedPublished = new List<BattleEvent>();
         failingBattle.EventRecorded += failedPublished.Add;

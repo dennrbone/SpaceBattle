@@ -44,12 +44,7 @@ public sealed partial class Battle
         field = new Battlefield(config.Width, config.Height);
         ValidateConfig(config, field);
         rotation = RotationSettings.FromStep(config.RotationStepRadians);
-        scope = new BattleScope(config, field, configureScope, scopeParent, restoredScope, restoring);
-
-        RegisterOrderHandlers();
-        RegisterCollisionHandlers(config);
-        scope.ValidateLocalRegistrations(restoredScope);
-        scope.LoadCollisionRule(config);
+        scope = new BattleScope(config, field, configureScope, scopeParent, restoredScope, restoring, this);
 
         foreach (var spawn in config.InitialShips)
             AddConfiguredShip(spawn);
@@ -66,6 +61,11 @@ public sealed partial class Battle
     public event Action<BattleEvent>? EventRecorded;
 
     internal BattleScope Scope => scope;
+    internal BattleConfig Config => config;
+    internal Ship? FindShip(int id) => ships.GetValueOrDefault(id);
+
+    public bool Accepts(BattleOrder order) => order.Kind is not null &&
+        scope.Orders.TryGetValue(order.Kind, out var definition) && definition.Accepts(order);
 
     internal void ClaimForScheduling(bool restoring = false)
     {
@@ -109,6 +109,8 @@ public sealed partial class Battle
 
     public void Submit(BattleOrder order)
     {
+        if (!Accepts(order))
+            throw new ArgumentException($"Unknown order or invalid parameters: '{order.Kind}'.", nameof(order));
         commandQueue.Enqueue(BuildOrderCommand(order));
         RecordEvent(new BattleEvent(BattleEventKind.OrderReceived, order.PlayerId, order.ShipId));
     }
@@ -182,35 +184,22 @@ public sealed partial class Battle
     private ICommand BuildOrderCommand(BattleOrder order)
     {
         var childMacro = ships.TryGetValue(order.ShipId, out var ship)
-            ? scope.Resolve<ICommand?>($"Orders.{order.Kind}.Macro", order, ship)
+            ? scope.Resolve<ICommand?>($"Orders.{scope.Orders[order.Kind].Id}.Macro", order, ship)
             : null;
         return CreateOrderCommand(order, childMacro);
     }
 
     internal ICommand CreateOrderCommand(BattleOrder order, ICommand? childMacro, Guid? id = null)
     {
-        var command = scope.Resolve<ICommand>($"Orders.{order.Kind}", order, childMacro);
-        IGameItem[] targets = childMacro is null
-            ? []
-            : order.Kind == BattleOrderKind.Refuel
-                ? [ships[order.ShipId].Item, ships[order.TankerShipId].Item]
-                : [ships[order.ShipId].Item];
-        var parameters = new Dictionary<string, object>(StringComparer.Ordinal)
-        {
-            ["playerId"] = order.PlayerId,
-            ["shipId"] = order.ShipId
-        };
-        if (order.Kind == BattleOrderKind.Refuel)
-        {
-            parameters["tankerShipId"] = order.TankerShipId;
-            parameters["transferAmount"] = order.TransferAmount;
-        }
+        var definition = scope.Orders[order.Kind];
+        var command = scope.Resolve<ICommand>($"Orders.{definition.Id}", order, childMacro);
+        var targets = childMacro is null ? [] : GetCommandDescriptor(childMacro).Targets;
 
         scope.AttachCommandDescriptor(command, new CommandDescriptor(
             id ?? Guid.NewGuid(),
             $"Orders.{order.Kind}",
             targets,
-            parameters,
+            OrderParameters.Write(definition, order),
             childMacro is null ? null : [childMacro],
             order));
         return command;
@@ -290,7 +279,7 @@ public sealed partial class Battle
         return new BattleStepResult(step, Status, WinnerPlayerId);
     }
 
-    private Ship ValidateOrderShip(BattleOrder order)
+    internal Ship ValidateOrderShip(BattleOrder order)
     {
         if (Status != BattleStatus.InProgress)
             throw new BattleFinishedException();
@@ -303,147 +292,32 @@ public sealed partial class Battle
         return ship;
     }
 
-    private static void ExecuteOrResolve(ICommand? child, Func<ICommand> fallback) =>
-        (child ?? fallback()).Execute();
-
-    private void RegisterOrderHandlers()
+    internal void ScheduleRocket(GameTransaction tx, Ship ship, PendingRocket pending)
     {
-        scope.Register("Orders.Move.Macro", (active, args) =>
-            active.Resolve<ICommand>("Movement", ((Ship)args[1]).Item));
-        scope.Register("Orders.RotateClockwise.Macro", (active, args) =>
-            active.Resolve<ICommand>("RotateClockwise", ((Ship)args[1]).Item));
-        scope.Register("Orders.RotateCounterClockwise.Macro", (active, args) =>
-            active.Resolve<ICommand>("RotateCounterClockwise", ((Ship)args[1]).Item));
-        scope.Register("Orders.Fire.Macro", (active, args) =>
-            active.Resolve<ICommand>("Fire", ((Ship)args[1]).Item));
-        scope.Register("Orders.Refuel.Macro", (active, args) =>
+        BattleEvent fired = null!;
+        tx.OnCommit(() =>
         {
-            var order = (BattleOrder)args[0];
-            var ship = (Ship)args[1];
-            return order.TankerShipId != ship.Id && ships.TryGetValue(order.TankerShipId, out var tanker)
-                ? active.Resolve<ICommand>("Refuel", ship.Item, tanker.Item, new FuelTransferRequest(order.TransferAmount))
-                : null;
+            var spawned = new Rocket(scope, nextObjectId++, pending.OwnerPlayerId, pending.Position, pending.Direction, config.RocketSpeed);
+            rockets.Add(spawned);
+            fired = new BattleEvent(BattleEventKind.RocketFired, ship.PlayerId, ship.Id, ObjectId: spawned.Id, Position: spawned.Position);
+            events.Add(fired);
         });
-
-        scope.Register("Orders.Move", (active, args) =>
-        {
-            var order = (BattleOrder)args[0];
-            var child = (ICommand?)args[1];
-            return new ActionCommand(() =>
-            {
-                var ship = ValidateOrderShip(order);
-                ExecuteOrResolve(child, () => active.Resolve<ICommand>("Movement", ship.Item));
-                var position = (Vector2D)active.Transactions.GetCurrentValue(ship.Item, nameof(Ship.Position));
-                RecordEvent(new BattleEvent(BattleEventKind.ShipPositionChanged, ship.PlayerId, ship.Id, Position: position));
-            });
-        });
-
-        scope.Register("Orders.RotateClockwise", (active, args) =>
-        {
-            var order = (BattleOrder)args[0];
-            var child = (ICommand?)args[1];
-            return new ActionCommand(() =>
-            {
-                var ship = ValidateOrderShip(order);
-                ExecuteOrResolve(child, () => active.Resolve<ICommand>("RotateClockwise", ship.Item));
-                var position = (Vector2D)active.Transactions.GetCurrentValue(ship.Item, nameof(Ship.Position));
-                RecordEvent(new BattleEvent(BattleEventKind.ShipDirectionChanged, ship.PlayerId, ship.Id, Position: position));
-            });
-        });
-
-        scope.Register("Orders.RotateCounterClockwise", (active, args) =>
-        {
-            var order = (BattleOrder)args[0];
-            var child = (ICommand?)args[1];
-            return new ActionCommand(() =>
-            {
-                var ship = ValidateOrderShip(order);
-                ExecuteOrResolve(child, () => active.Resolve<ICommand>("RotateCounterClockwise", ship.Item));
-                var position = (Vector2D)active.Transactions.GetCurrentValue(ship.Item, nameof(Ship.Position));
-                RecordEvent(new BattleEvent(BattleEventKind.ShipDirectionChanged, ship.PlayerId, ship.Id, Position: position));
-            });
-        });
-
-        scope.Register("Orders.Fire", (active, args) =>
-        {
-            var order = (BattleOrder)args[0];
-            var child = (ICommand?)args[1];
-            return new ActionCommand(() =>
-            {
-                var ship = ValidateOrderShip(order);
-                active.Transactions.Execute(tx =>
-                {
-                    ExecuteOrResolve(child, () => active.Resolve<ICommand>("Fire", ship.Item));
-                    var armed = active.Resolve<IArmedObjectAdapterFactory>("IArmedObject.AdapterFactory")
-                        .Create(tx.Enlist(ship.Item));
-                    var pending = armed.PendingRocket;
-                    Rocket? spawned = null;
-                    tx.OnCommit(() =>
-                    {
-                        spawned = new Rocket(active, nextObjectId++, pending.OwnerPlayerId, pending.Position, pending.Direction, config.RocketSpeed);
-                        rockets.Add(spawned);
-                        events.Add(new BattleEvent(BattleEventKind.RocketFired, ship.PlayerId, ship.Id, ObjectId: spawned.Id, Position: spawned.Position));
-                    });
-                    tx.OnNotification(() =>
-                        NotifyEventRecorded(new BattleEvent(BattleEventKind.RocketFired, ship.PlayerId, ship.Id, ObjectId: spawned!.Id, Position: spawned.Position)));
-                });
-            });
-        });
-
-        scope.Register("Orders.Refuel", (active, args) =>
-        {
-            var order = (BattleOrder)args[0];
-            var child = (ICommand?)args[1];
-            return new ActionCommand(() =>
-            {
-                var ship = ValidateOrderShip(order);
-                if (!config.RefuelEnabled)
-                    throw new RefuelDisabledException();
-
-                if (order.TankerShipId == ship.Id
-                    || !ships.TryGetValue(order.TankerShipId, out var tanker)
-                    || tanker.PlayerId != order.PlayerId
-                    || !tanker.IsActive
-                    || !tanker.IsTanker)
-                    throw new TankerUnavailableException();
-
-                var fuelBefore = (int)active.Transactions.GetCurrentValue(ship.Item, nameof(Ship.Fuel));
-                ExecuteOrResolve(child, () => active.Resolve<ICommand>("Refuel", ship.Item, tanker.Item, new FuelTransferRequest(order.TransferAmount)));
-                var transferred = (int)active.Transactions.GetCurrentValue(ship.Item, nameof(Ship.Fuel)) - fuelBefore;
-                RecordEvent(new BattleEvent(BattleEventKind.FuelTransferred, ship.PlayerId, ship.Id, tanker.Id, Amount: transferred));
-            });
-        });
+        tx.OnNotification(() => NotifyEventRecorded(fired));
     }
 
-    private void RegisterCollisionHandlers(BattleConfig battleConfig)
+    internal static void RegisterCollisionHandlers(BattleScope scope)
     {
-        scope.Register("Collisions.Ship.Destroy", (_, args) =>
-            new DestroyCollidingShipsCommand((IReadOnlyList<Ship>)args[0], DisableShip, RecordEvent));
-
-        scope.Register("Collisions.Ship.Bounce", (active, args) =>
+        scope.RegisterOperation("Collisions.Ship.Destroy", (active, args) =>
+            new DestroyCollidingShipsCommand((IReadOnlyList<Ship>)args[0], active.Owner.DisableShip, active.Owner.RecordEvent),
+            ["Collisions.Ship"], [], [typeof(IReadOnlyList<Ship>)]);
+        scope.RegisterOperation("Collisions.Ship.Bounce", (active, args) =>
             new BounceCollidingShipsCommand(
                 (IReadOnlyList<Ship>)args[0],
-                ships.Values.Where(ship => ship.IsActive).ToArray(),
-                field,
+                active.Owner.ships.Values.Where(ship => ship.IsActive).ToArray(),
+                active.Owner.field,
                 active,
-                rotation,
-                RecordEvent));
-
-        if (battleConfig.VersionedCollisionStrategies is not null)
-        {
-            foreach (var (key, registration) in battleConfig.VersionedCollisionStrategies)
-            {
-                ArgumentNullException.ThrowIfNull(registration);
-                ArgumentException.ThrowIfNullOrWhiteSpace(registration.Version);
-                ArgumentNullException.ThrowIfNull(registration.Factory);
-                scope.Register(key, (_, args) => registration.Factory((IReadOnlyList<Ship>)args[0]), version: registration.Version);
-            }
-        }
-        else if (battleConfig.CollisionStrategies is not null)
-        {
-            foreach (var (key, factory) in battleConfig.CollisionStrategies)
-                scope.Register(key, (_, args) => factory((IReadOnlyList<Ship>)args[0]), version: "1");
-        }
+                active.Owner.rotation,
+                active.Owner.RecordEvent), ["Collisions.Ship"], ["StraightMove"], [typeof(IReadOnlyList<Ship>)]);
     }
 
     private Ship AddConfiguredShip(ShipSpawn spawn)
@@ -607,7 +481,7 @@ public sealed partial class Battle
         return new OrderOutcome(order, reason);
     }
 
-    private void RecordEvent(BattleEvent battleEvent)
+    internal void RecordEvent(BattleEvent battleEvent)
     {
         if (scope.Transactions.Current is { } active)
         {

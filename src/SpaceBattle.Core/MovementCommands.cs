@@ -12,6 +12,7 @@ internal readonly record struct FuelTransferLimit(int MaxAmount);
 
 [GenerateCommand]
 [CompatibleRule("Movement")]
+[CompatibleRule("StraightMove")]
 internal sealed class Move(IMovingObject target) : ICommand
 {
     public void Execute()
@@ -37,6 +38,9 @@ internal sealed class Move(IMovingObject target) : ICommand
 
 [GenerateCommand]
 [CompatibleRule("Movement")]
+[CompatibleRule("RotateClockwise")]
+[CompatibleRule("RotateCounterClockwise")]
+[CompatibleRule("Refuel")]
 internal sealed class CheckFuel(IFuelTank target, MovementFuelCost cost) : ICommand
 {
     public void Execute()
@@ -48,6 +52,8 @@ internal sealed class CheckFuel(IFuelTank target, MovementFuelCost cost) : IComm
 
 [GenerateCommand]
 [CompatibleRule("Movement")]
+[CompatibleRule("RotateClockwise")]
+[CompatibleRule("RotateCounterClockwise")]
 internal sealed class BurnFuel(IFuelTank target, MovementFuelCost cost) : ICommand
 {
     public void Execute()
@@ -61,6 +67,7 @@ internal sealed class BurnFuel(IFuelTank target, MovementFuelCost cost) : IComma
 }
 
 [GenerateCommand]
+[CompatibleRule("Refuel")]
 internal sealed class TransferFuel(
     IFuelTank receiver,
     IFuelTank tanker,
@@ -82,7 +89,7 @@ internal sealed class TransferFuel(
     }
 }
 
-internal abstract class OrderRejectedException(OrderResult reason, string message) : Exception(message)
+public class OrderRejectedException(OrderResult reason, string message) : Exception(message)
 {
     public OrderResult Reason { get; } = reason;
 }

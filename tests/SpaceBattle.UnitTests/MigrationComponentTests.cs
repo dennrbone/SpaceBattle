@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Net.WebSockets;
+using System.Text.Json;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.AspNetCore.Builder;
@@ -21,6 +23,159 @@ public sealed class MigrationComponentTests
     private const int RemoteBattle = 1 << MigrationOptions.LocalIdBits | 4;
     private const string ManagementKey = "migration-component-management-key-1234";
     private const string PeerKey = "migration-component-peer-key-0000000000";
+
+    [Fact]
+    public async Task DoubleMoveSurvivesTransferBetweenTwoKestrelHostsAndReceiptReplay()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var token = timeout.Token;
+        await using var target = await Node.StartAsync(nodeId: 1, scopeParent: OcpOrderTests.Extensions());
+        await using var source = await Node.StartAsync(target.Client.BaseAddress!.AbsoluteUri, scopeParent: OcpOrderTests.Extensions());
+        var settings = OcpOrderTests.Settings with { Width = 12 };
+        using var created = await Post(source, "", new { player1Id = 1, player2Id = 2, config = settings });
+        var id = Guid.NewGuid();
+        var order = new AgentOrder(10, "DoubleMove");
+        using var alice = await Connect(source, "alice");
+        using var bob = await Connect(source, "bob");
+        Assert.Equal(0, await alice.SnapshotAsync());
+        Assert.Equal(0, await bob.SnapshotAsync());
+        Assert.Equal("accepted", await alice.ReplyAsync(0, id, order));
+        using var moved = await Post(source, "/transfer", new { target = 1, transferId = Guid.NewGuid() });
+        var result = await moved.Content.ReadFromJsonAsync<JsonElement>(token);
+        Assert.Equal("Committed", result.GetProperty("phase").GetString());
+        var redirect = (await alice.NextAsync("battleMoved")).GetProperty("reconnect").GetString();
+        Assert.Equal(target.Client.BaseAddress!.Port, new Uri(redirect!).Port);
+        Assert.Equal(redirect, (await bob.NextAsync("battleMoved")).GetProperty("reconnect").GetString());
+        using var reconnected = await Connect(source, "alice");
+        Assert.Equal(redirect, (await reconnected.NextAsync("battleMoved")).GetProperty("reconnect").GetString());
+        using var first = await Connect(target, "alice");
+        using var second = await Connect(target, "bob");
+        Assert.Equal(0, await first.SnapshotAsync());
+        Assert.Equal(0, await second.SnapshotAsync());
+        Assert.Equal("accepted", await first.ReplyAsync(0, id, order));
+        Assert.Equal("accepted", await second.ReplyAsync(0, Guid.NewGuid()));
+        var step = await first.SnapshotAsync();
+        Assert.Equal(step, await second.SnapshotAsync());
+        Assert.Equal("accepted", await first.ReplyAsync(step, Guid.NewGuid(), order));
+        Assert.Equal("accepted", await second.ReplyAsync(step, Guid.NewGuid()));
+        var snapshot = (await first.NextAsync("battleSnapshot")).GetProperty("snapshot").Deserialize<BattleSnapshot>(GameState.Json)!;
+        Assert.Equal(new Vector2D(6, 1), snapshot.Ships[0].Position);
+        Assert.Equal(3, snapshot.Ships[0].Fuel);
+
+        async Task<HttpResponseMessage> Post(Node node, string path, object payload)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"/control/battles/1{path}");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ManagementKey);
+            request.Content = JsonContent.Create(payload, options: GameState.Json);
+            return (await node.Client.SendAsync(request, token)).EnsureSuccessStatusCode();
+        }
+
+        async Task<MigrationCluster.Agent> Connect(Node node, string login)
+        {
+            using var response = await node.Client.PostAsJsonAsync("/sessions", new { login, password = "pass" }, token);
+            var session = await response.Content.ReadFromJsonAsync<AuthSession>(token);
+            var socket = new ClientWebSocket();
+            socket.Options.Proxy = null;
+            socket.Options.SetRequestHeader("Authorization", $"Bearer {session!.Token}");
+            await socket.ConnectAsync(new UriBuilder(node.Client.BaseAddress!) { Scheme = "ws", Path = "/ws/battles/1" }.Uri, token);
+            return new MigrationCluster.Agent(1, socket, token);
+        }
+    }
+
+    [Fact]
+    public async Task RestartFinishesAnInterruptedTransferWithAQueuedExtendedOrder()
+    {
+        var left = Directory.CreateTempSubdirectory().FullName;
+        var right = Directory.CreateTempSubdirectory().FullName;
+        var ticket = new TransferTicket(Guid.NewGuid(), 1, 0, 1, 1);
+        var battle = new Battle(OcpOrderTests.Extensions(), OcpOrderTests.Settings);
+        battle.Submit(new BattleOrder(1, 10, "DoubleMove"));
+        var state = GameState.Create(1, 1, 2, battle, 2) with { Player1Login = "alice", Player2Login = "bob" };
+        using (var store = new BattleStore(right, 1))
+            await store.WriteAsync(BattleJournal.Empty(1).Change(ticket, TransferPhase.Staged) with
+            {
+                Staged = new TransferOffer(ticket, state)
+            });
+        using (var store = new BattleStore(left, 0))
+            await store.WriteAsync(BattleJournal.Empty(1).Change(ticket, TransferPhase.Released) with
+            {
+                Ownership = LocalOwnership.Released, Epoch = 1, CurrentTransfer = ticket.TransferId, Snapshot = state
+            });
+        await using var target = await Node.StartAsync(nodeId: 1, directory: right, scopeParent: OcpOrderTests.Extensions());
+        Assert.False(target.Scheduler.Receiver.IsParticipant(1, 1));
+        await using var source = await Node.StartAsync(target.Client.BaseAddress!.AbsoluteUri, directory: left,
+            scopeParent: OcpOrderTests.Extensions());
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        while (source.Service.GetStatus(1, ticket.TransferId)?.Phase != TransferPhase.Committed)
+            await Task.Delay(10, timeout.Token);
+        Assert.False(source.Scheduler.Receiver.IsParticipant(1, 1));
+        var recovered = await WaitAtTenAsync(target.Service);
+        Assert.Equal(new Vector2D(4, 1), recovered.Battle.Ships[0].Position);
+        Assert.Empty(recovered.Battle.CommandQueue!.Queue);
+    }
+
+    [Fact]
+    public async Task UnwritableProgressAndRollbackJournalsKeepTheOrderRetryableAndTheOwnerUnique()
+    {
+        var path = Directory.CreateTempSubdirectory().FullName;
+        var checkpoint = Path.Combine(path, "1.json");
+        var progress = Path.Combine(path, "1.progress");
+        using var logs = new CompactionLog();
+        await using var target = await Node.StartAsync(nodeId: 1, scopeParent: OcpOrderTests.Extensions(), intercept: async (context, next) =>
+        {
+            if (Equals(context.Request.RouteValues["operation"], "stage"))
+            {
+                File.Move(checkpoint, checkpoint + ".backup");
+                Directory.CreateDirectory(checkpoint);
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                return;
+            }
+            await next(context);
+        });
+        await using var source = await Node.StartAsync(target.Client.BaseAddress!.AbsoluteUri, directory: path,
+            logs: logs, scopeParent: OcpOrderTests.Extensions());
+        await source.Service.CreateAsync(1, new(1, 2, OcpOrderTests.Settings), 2, null);
+        await WaitAtTenAsync(source.Service);
+        var order = new BattleOrder(1, 10, "DoubleMove");
+        var message = Guid.NewGuid();
+        Directory.Move(progress, progress + ".backup");
+        await File.WriteAllTextAsync(progress, "unwritable directory");
+        try
+        {
+            Assert.Equal(ReplyReceipt.RetryLater, (await source.Service.ReceiveAsync(1, 1, 0, message, [order])).Receipt);
+        }
+        finally
+        {
+            File.Delete(progress);
+            Directory.Move(progress + ".backup", progress);
+        }
+        Assert.Empty((await source.Service.CheckpointAsync(1)).Accepted);
+        Assert.Equal(ReplyReceipt.Accepted, (await source.Service.ReceiveAsync(1, 1, 0, message, [order])).Receipt);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var transferId = Guid.NewGuid();
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/control/battles/1/transfer");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ManagementKey);
+        request.Content = JsonContent.Create(new { target = 1, transferId });
+        try
+        {
+            using var response = await source.Client.SendAsync(request, timeout.Token);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+            await logs.RollbackFailed.Task.WaitAsync(timeout.Token);
+            Assert.Equal(TransferPhase.Preparing, source.Service.GetStatus(1, transferId)!.Phase);
+            Assert.False(target.Scheduler.Receiver.IsParticipant(1, 1));
+        }
+        finally
+        {
+            Directory.Delete(checkpoint);
+            File.Move(checkpoint + ".backup", checkpoint);
+        }
+        while (source.Service.GetStatus(1, transferId)?.Phase != TransferPhase.Aborted)
+            await Task.Delay(10, timeout.Token);
+        Assert.Equal(ReplyReceipt.Accepted, (await source.Service.ReceiveAsync(1, 1, 0, message, [order])).Receipt);
+        var saved = await source.Service.CheckpointAsync(1);
+        Assert.Equal(message, Assert.Single(saved.Accepted).MessageId);
+        Assert.Equal("Orders.DoubleMove", Assert.Single(saved.Accepted[0].Orders).Key);
+    }
 
     [Fact]
     public async Task AuthorizedTargetStagesValidatesAndCommitsIdempotentlyWithoutRunningAStagedGame()
@@ -925,14 +1080,17 @@ public sealed class MigrationComponentTests
     private sealed class CompactionLog : ILoggerProvider, ILogger
     {
         internal TaskCompletionSource<Exception?> Failure { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource RollbackFailed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public ILogger CreateLogger(string categoryName) => this;
-        public bool IsEnabled(LogLevel logLevel) => logLevel == LogLevel.Debug;
+        public bool IsEnabled(LogLevel logLevel) => logLevel is LogLevel.Debug or LogLevel.Warning;
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
             if (formatter(state, exception).StartsWith("Unable to compact progress", StringComparison.Ordinal))
                 Failure.TrySetResult(exception);
+            if (formatter(state, exception).StartsWith("Awaiting a writable journal", StringComparison.Ordinal))
+                RollbackFailed.TrySetResult();
         }
         public void Dispose() { }
     }

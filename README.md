@@ -81,7 +81,7 @@ npx wscat -c ws://127.0.0.1:5080/ws/battles/1 -H "Authorization: Bearer $TOKEN"
 }
 ```
 
-Агент отвечает сообщением `orders`. Для пропуска хода отправьте `"orders": []`. У каждого приказа обязательны `shipId` и `kind` (`Move`, `RotateClockwise`, `RotateCounterClockwise`, `Fire` или `Refuel`). Для `Refuel` передайте также `tankerShipId` и `transferAmount`. Идентификатор игрока сервер берёт из сессии. Размер сообщения ограничен 64 КиБ, поддерживаются фрагменты.
+Агент отвечает сообщением `orders`. Для пропуска хода отправьте `"orders": []`. У каждого приказа обязательны `shipId` и строковый `kind` (по умолчанию `Move`, `RotateClockwise`, `RotateCounterClockwise`, `Fire` или `Refuel`). Для `Refuel` передайте также `tankerShipId` и `transferAmount`. Дополнительные типы приказов могут принимать JSON-поле `parameters`. Сервер берёт игрока из сессии и проверяет каждый приказ по регистрациям боя. Неизвестный тип или недопустимые параметры дают `rejected` с причиной `invalidOrder` для всего пакета. Размер сообщения ограничен 64 КиБ, поддерживаются фрагменты.
 
 ```json
 {
@@ -233,6 +233,47 @@ dotnet test -c Release --filter FullyQualifiedName~BattleMigrationLoadTests --lo
 ```
 
 [Сравнение нагрузочных прогонов](docs/DECISIONS.md#сравнение-нагрузочных-прогонов).
+
+## Как добавить правило и приказ (OCP)
+
+Пример из [OcpOrderTests](tests/SpaceBattle.UnitTests/OcpOrderTests.cs) работает только в боях с указанным родительским Scope. В стандартной поставке `DoubleMove` отсутствует.
+
+```csharp
+using System.Collections.Immutable;
+using SpaceBattle.Core;
+
+var parent = new BattleScopeParent("double-move/1", scope =>
+{
+    scope.RegisterRule(new("DoubleMove", _ => """["Commands.Move","Commands.Move"]""")
+    {
+        Allowed = ["Commands.Move", "Commands.BurnFuel"],
+        Required = ImmutableDictionary<string, int>.Empty.Add("Commands.Move", 2)
+    });
+    scope.RegisterOrder(new("DoubleMove", "DoubleMove"));
+});
+var config = new BattleConfig
+{
+    MovementFuelCost = 1,
+    InitialShips = [new(10, 1, new(2, 1), 0, 5), new(20, 2, new(1, 8), 0, 5)]
+}.WithRulesJson("""
+    {"Movement":["Commands.Move"],
+     "DoubleMove":["Commands.Move","Commands.BurnFuel","Commands.Move"]}
+    """);
+var battle = new Battle(parent, config);
+battle.Submit(new BattleOrder(1, 10, "DoubleMove"));
+var result = battle.ProcessNextCommand(); // корабль 10: (4, 1), топливо 4
+```
+
+- `WithRulesJson` заменяет `RuleConfigs` словарём JSON-массивов в прежнем строковом формате. Пропущенные правила получают значения по умолчанию. `MovementJson` имеет приоритет для `Movement`. Общая фабрика читает локальный `<правило>.config`; каждый вызов создаёт новый макрос и новые операции в порядке массива.
+- Совместимость задайте со стороны правила (`Allowed`) или команды (`[GenerateCommand]` и один или несколько `[CompatibleRule("...")]`). Для генератора подключите `SpaceBattle.AdapterGenerator` как анализатор и вызовите `GeneratedRegistrations.Register(scope)` внутри своего модуля. Альтернатива — `scope.RegisterCommand` с фабрикой, правилами, зависимостями и типами аргументов. `Required` задаёт точные количества; `Validate` позволяет проверить дополнительные ограничения. Несовместимость, отсутствие зависимости и ошибки сигнатуры обнаруживаются при создании боя.
+- Приказ связывает идентификатор с правилом. Для дополнительных данных задайте `Arguments`, чистую проверку `Accepts`, привязку объектов и параметров `Bind`, проверку состояния `Validate` и при необходимости `Execute`. Пример с числовым параметром — `TypedOrderParametersAndCustomCommandSurviveRestoration`. Для собственных типов аргументов зарегистрируйте `RegisterParameter<T>` с преобразованием в поддерживаемое `SerializedValue` значение и обратно.
+- Передайте `parent` в `SpaceBattle.Server.Program.Build(args, scopeParent: parent)` на каждом узле. Версия должна однозначно обозначать один и тот же набор расширений. В пакете `orders` отправьте `{"shipId":10,"kind":"DoubleMove"}`. Для обычного боя без расширения используйте стандартный родительский Scope и уберите ключ `DoubleMove` из JSON.
+
+Для защиты запустите проверки изоляции трёх конфигураций, совместимости, отката второго перемещения, FIFO и UUID, WebSocket, переноса между потоками и двумя Kestrel-серверами:
+
+```sh
+dotnet test --filter "FullyQualifiedName~OcpRuleTests|FullyQualifiedName~OcpOrderTests|FullyQualifiedName~DoubleMove|FullyQualifiedName~RestartFinishesAnInterruptedTransfer|FullyQualifiedName~AdapterGeneratorTests"
+```
 
 ## Сквозной сценарий и демонстрация на защите
 

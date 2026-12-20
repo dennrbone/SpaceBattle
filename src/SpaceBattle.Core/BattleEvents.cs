@@ -9,40 +9,26 @@ public enum BattleOrderKind
     Refuel
 }
 
-public readonly record struct BattleOrder
+public readonly record struct BattleOrder(int PlayerId, int ShipId, string Kind,
+    int TankerShipId = 0, int TransferAmount = 0, string? Parameters = null)
 {
-    private BattleOrder(int playerId, int shipId, BattleOrderKind kind, int tankerShipId = 0, int transferAmount = 0)
-    {
-        PlayerId = playerId;
-        ShipId = shipId;
-        Kind = kind;
-        TankerShipId = tankerShipId;
-        TransferAmount = transferAmount;
-    }
-
-    public int PlayerId { get; }
-    public int ShipId { get; }
-    public BattleOrderKind Kind { get; }
-    public int TankerShipId { get; }
-    public int TransferAmount { get; }
-
     public static BattleOrder FromAgent(int playerId, AgentOrder order) =>
-        new(playerId, order.ShipId, order.Kind, order.TankerShipId, order.TransferAmount);
+        new(playerId, order.ShipId, order.Kind, order.TankerShipId, order.TransferAmount, order.Parameters?.GetRawText());
 
     public static BattleOrder Move(int playerId, int shipId) =>
-        new(playerId, shipId, BattleOrderKind.Move);
+        new(playerId, shipId, nameof(BattleOrderKind.Move));
 
     public static BattleOrder RotateClockwise(int playerId, int shipId) =>
-        new(playerId, shipId, BattleOrderKind.RotateClockwise);
+        new(playerId, shipId, nameof(BattleOrderKind.RotateClockwise));
 
     public static BattleOrder RotateCounterClockwise(int playerId, int shipId) =>
-        new(playerId, shipId, BattleOrderKind.RotateCounterClockwise);
+        new(playerId, shipId, nameof(BattleOrderKind.RotateCounterClockwise));
 
     public static BattleOrder Fire(int playerId, int shipId) =>
-        new(playerId, shipId, BattleOrderKind.Fire);
+        new(playerId, shipId, nameof(BattleOrderKind.Fire));
 
     public static BattleOrder Refuel(int playerId, int shipId, int tankerShipId, int amount) =>
-        new(playerId, shipId, BattleOrderKind.Refuel, tankerShipId, amount);
+        new(playerId, shipId, nameof(BattleOrderKind.Refuel), tankerShipId, amount);
 }
 
 public readonly record struct OrderOutcome(BattleOrder Order, OrderResult Result)

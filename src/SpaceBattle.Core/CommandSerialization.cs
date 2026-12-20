@@ -86,17 +86,6 @@ internal static class CommandGraphSerializer
     internal const int MaxGraphSize = 1024;
     internal const int MaxNestingDepth = 16;
 
-    private static readonly HashSet<string> StandardSingleObjectCommands = new(StringComparer.Ordinal)
-    {
-        "Commands.Move",
-        "Commands.CheckFuel",
-        "Commands.BurnFuel",
-        "Commands.RotateClockwise",
-        "Commands.RotateCounterClockwise",
-        "Commands.ConsumeRocket",
-        "Commands.FireRocket"
-    };
-
     internal static CommandQueueState Serialize(Battle battle, IEnumerable<ICommand> queue)
     {
         var queueIds = new List<Guid>();
@@ -250,16 +239,21 @@ internal static class CommandGraphSerializer
         if (node.FactoryKey.StartsWith("Orders.", StringComparison.Ordinal))
         {
             GameState.Require(parentBuffers is null, "Order commands cannot be nested inside macro commands.");
-            var order = ParseOrderParameters(node.FactoryKey, parameters);
+            var order = OrderParameters.Read(scope, node.FactoryKey, parameters);
             ICommand? childMacro = null;
             if (node.Children is { Length: > 0 })
             {
                 GameState.Require(node.Children.Length == 1, $"Order command '{node.Id}' must have at most one child macro.");
-                var expectedObjects = order.Kind == BattleOrderKind.Refuel
-                    ? new[] { $"Ship:{order.ShipId}", $"Ship:{order.TankerShipId}" }
-                    : new[] { $"Ship:{order.ShipId}" };
-                GameState.Require(node.ObjectIds.SequenceEqual(expectedObjects),
+                var definition = scope.Orders[order.Kind];
+                var ship = battle.FindShip(order.ShipId);
+                GameState.Require(ship is not null, $"Missing ship for '{node.FactoryKey}'.");
+                var arguments = definition.Bind(new OrderContext(battle, order, ship));
+                var bound = byId[node.Children[0]];
+                GameState.Require(arguments is not null &&
+                    node.ObjectIds.SequenceEqual(arguments.OfType<IGameItem>().Select(battle.Transactions.GetObjectId)) &&
+                    node.ObjectIds.SequenceEqual(bound.ObjectIds) && !bound.FactoryKey.StartsWith("Orders.", StringComparison.Ordinal),
                     $"Order command '{node.Id}' object references do not match its parameters.");
+                ValidateOrderOperations(battle, scope.Rules[definition.Rule], arguments, bound, byId, parsedParams);
                 childMacro = Reconstruct(battle, byId, parsedParams, node.Children[0], parentBuffers: null);
             }
             else
@@ -278,19 +272,10 @@ internal static class CommandGraphSerializer
 
         var resolvedItems = ResolveItems(battle, node.ObjectIds, parentBuffers);
         ICommand leaf;
-        if (node.FactoryKey == "Commands.TransferFuel")
+        if (scope.TryGetSignature(node.FactoryKey, out var signature))
         {
-            object? rawAmount = null;
-            GameState.Require(resolvedItems.Length == 2 && parameters is { Count: 1 } &&
-                parameters.TryGetValue("transferAmount", out rawAmount) && rawAmount is int,
-                $"Invalid parameters or targets for '{node.FactoryKey}'.");
-            leaf = scope.Resolve<ICommand>(node.FactoryKey, resolvedItems[0], resolvedItems[1], new FuelTransferRequest((int)rawAmount!));
-        }
-        else if (StandardSingleObjectCommands.Contains(node.FactoryKey))
-        {
-            GameState.Require(resolvedItems.Length == 1 && parameters is null,
-                $"Invalid parameters or targets for '{node.FactoryKey}'.");
-            leaf = scope.Resolve<ICommand>(node.FactoryKey, resolvedItems[0]);
+            var args = signature.Restore(node.FactoryKey, resolvedItems, parameters, scope.Codecs);
+            leaf = scope.Resolve<ICommand>(node.FactoryKey, args);
         }
         else
         {
@@ -310,6 +295,48 @@ internal static class CommandGraphSerializer
         return leaf;
     }
 
+    private static void ValidateOrderOperations(Battle battle, RuleDefinition rule, object[] arguments,
+        SerializedCommand bound, Dictionary<Guid, SerializedCommand> byId,
+        Dictionary<Guid, Dictionary<string, object>?> parameters)
+    {
+        // A queued macro can predate the current JSON. Check its own composition against the contract.
+        var operations = new List<SerializedCommand>();
+        CollectOperations(bound);
+        var scope = battle.Scope;
+        try
+        {
+            RuleLoader.Validate(scope, rule, battle.Config, operations.Select(op => op.FactoryKey).ToArray());
+        }
+        catch (FormatException error)
+        {
+            throw new InvalidDataException(error.Message, error);
+        }
+
+        foreach (var operation in operations)
+        {
+            scope.TryGetSignature(operation.FactoryKey, out var signature);
+            var expected = arguments.Take(signature!.Arguments.Length);
+            GameState.Require(operation.ObjectIds.SequenceEqual(expected.OfType<IGameItem>().Select(battle.Transactions.GetObjectId)),
+                $"Arguments of '{operation.FactoryKey}' do not match the order for '{rule.Key}'.");
+            var position = 0;
+            foreach (var argument in expected.Where(arg => arg is not IGameItem))
+            {
+                var (name, value) = ParameterCodec.Write(scope.Codecs, argument, position++);
+                GameState.Require(Equals(parameters[operation.Id]?.GetValueOrDefault(name), value),
+                    $"Parameter '{name}' does not match the order for '{rule.Key}'.");
+            }
+        }
+
+        void CollectOperations(SerializedCommand command)
+        {
+            if (command.FactoryKey != "Commands.Macro")
+                operations.Add(command);
+            else
+                foreach (var id in command.Children ?? [])
+                    CollectOperations(byId[id]);
+        }
+    }
+
     private static IGameItem[] ResolveItems(
         Battle battle,
         string[] objectIds,
@@ -325,30 +352,4 @@ internal static class CommandGraphSerializer
         return items;
     }
 
-    private static BattleOrder ParseOrderParameters(string factoryKey, Dictionary<string, object>? parameters)
-    {
-        GameState.Require(
-            Enum.TryParse<BattleOrderKind>(factoryKey.AsSpan(7), out var kind) && $"Orders.{kind}" == factoryKey && Enum.IsDefined(kind),
-            $"Unknown command factory '{factoryKey}'.");
-        object? rawPlayer = null;
-        object? rawShip = null;
-        GameState.Require(parameters is not null &&
-            parameters.TryGetValue("playerId", out rawPlayer) && rawPlayer is int &&
-            parameters.TryGetValue("shipId", out rawShip) && rawShip is int,
-            $"Missing order parameters for '{factoryKey}'.");
-
-        if (kind == BattleOrderKind.Refuel)
-        {
-            object? rawTanker = null;
-            object? rawAmount = null;
-            GameState.Require(parameters!.Count == 4 &&
-                parameters.TryGetValue("tankerShipId", out rawTanker) && rawTanker is int &&
-                parameters.TryGetValue("transferAmount", out rawAmount) && rawAmount is int,
-                $"Invalid refuel parameters for '{factoryKey}'.");
-            return BattleOrder.Refuel((int)rawPlayer!, (int)rawShip!, (int)rawTanker!, (int)rawAmount!);
-        }
-
-        GameState.Require(parameters!.Count == 2, $"Unexpected parameters for '{factoryKey}'.");
-        return BattleOrder.FromAgent((int)rawPlayer!, new AgentOrder((int)rawShip!, kind));
-    }
 }
