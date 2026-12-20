@@ -225,6 +225,29 @@ public class AdapterGeneratorTests
     }
 
     [Fact]
+    public void CompilesTypedRegistrationsInAnExternalAssemblyWithoutFriendAccess()
+    {
+        var (_, compilation) = RunGenerator("""
+            using SpaceBattle.Core;
+            namespace Demo;
+            [GenerateAdapter]
+            internal interface IScore { int Score { get; set; } }
+            [GenerateCommand, CompatibleRule("Movement"), CompatibleRule("RotateClockwise")]
+            internal sealed class Bonus(IFuelTank tank, [CommandParameter] int amount) : ICommand
+            {
+                public void Execute() => tank.Fuel += amount;
+            }
+            public static class Module
+            {
+                public static BattleScopeParent Create() => new("demo/1", Demo.GeneratedRegistrations.Register);
+            }
+            """, "Demo");
+        using var output = new MemoryStream();
+        var result = compilation.Emit(output);
+        Assert.True(result.Success, string.Join(Environment.NewLine, result.Diagnostics));
+    }
+
+    [Fact]
     public void RegistersANewGeneratedMovementOperationAndItsDependencyBeforeLoadingJson()
     {
         const string source = """
@@ -363,7 +386,7 @@ public class AdapterGeneratorTests
         Assert.Equal("{{Unknown}} { text } {{Unknown}}", result);
     }
 
-    private static (GeneratorDriverRunResult Result, Compilation OutputCompilation) RunGenerator(string source)
+    private static (GeneratorDriverRunResult Result, Compilation OutputCompilation) RunGenerator(string source, string assembly = "SpaceBattle.UnitTests")
     {
         var parseOptions = CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.Preview);
         var syntaxTree = CSharpSyntaxTree.ParseText(source, parseOptions);
@@ -375,7 +398,7 @@ public class AdapterGeneratorTests
             .ToArray();
 
         var compilation = CSharpCompilation.Create(
-            assemblyName: "SpaceBattle.UnitTests",
+            assemblyName: assembly,
             syntaxTrees: [syntaxTree],
             references: references,
             options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));

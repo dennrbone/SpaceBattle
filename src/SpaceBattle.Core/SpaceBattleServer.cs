@@ -6,6 +6,7 @@ public sealed partial class SpaceBattleServer
     public const int DefaultMaxSessionsPerPlayer = 32;
 
     private readonly IProgramRuntime runtime;
+    private readonly BattleScopeParent scopeParent;
     private readonly IRatingCalculator ratingCalculator;
     private readonly IRatingGapPolicy ratingGapPolicy;
     private readonly TimeProvider timeProvider;
@@ -38,12 +39,14 @@ public sealed partial class SpaceBattleServer
         IRatingGapPolicy? ratingGapPolicy = null,
         TimeProvider? timeProvider = null,
         TimeSpan? sessionLifetime = null,
-        int maxSessionsPerPlayer = DefaultMaxSessionsPerPlayer)
+        int maxSessionsPerPlayer = DefaultMaxSessionsPerPlayer,
+        BattleScopeParent? scopeParent = null)
     {
         var lifetime = sessionLifetime ?? DefaultSessionLifetime;
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(lifetime, TimeSpan.Zero, nameof(sessionLifetime));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxSessionsPerPlayer);
         this.runtime = runtime ?? new CSharpProgramRuntime();
+        this.scopeParent = scopeParent ?? BattleScopeParent.Default;
         this.ratingCalculator = ratingCalculator ?? new EloRatingCalculator();
         this.ratingGapPolicy = ratingGapPolicy ?? new RatioRatingGapPolicy();
         this.timeProvider = timeProvider ?? TimeProvider.System;
@@ -338,7 +341,7 @@ public sealed partial class SpaceBattleServer
             throw new InvalidOperationException($"Failed to start player 2 program: {string.Join("; ", player2Launch.Errors)}");
         }
 
-        var battle = new Battle(host.PinnedConfig);
+        var battle = new Battle(scopeParent, host.PinnedConfig);
         host.Start(battle, player1Launch.Session!, player2Launch.Session!);
         return battle.GetSnapshot();
     }
@@ -630,7 +633,12 @@ public sealed partial class SpaceBattleServer
         }
 
         foreach (var order in decided)
-            battle.Submit(order);
+        {
+            if (order.PlayerId != playerId || !battle.Accepts(order))
+                host.RejectedOrders++;
+            else
+                battle.Submit(order);
+        }
     }
 
     private static void NotifyObservers(BattleHost host, int previousEventCount)

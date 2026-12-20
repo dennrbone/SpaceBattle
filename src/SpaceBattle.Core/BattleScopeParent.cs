@@ -12,6 +12,20 @@ public sealed record BattleScopeState(string BuiltInVersion, ImmutableArray<Scop
 /// <summary>Publishes shared factories for a group of battles and retains versions for snapshot recovery.</summary>
 public sealed class BattleScopeParent
 {
+    internal BattleScope Shared { get; }
+    internal string BuiltInVersion { get; } = "1";
+
+    public BattleScopeParent() => Shared = BattleScope.CreateShared(null);
+
+    /// <summary>The version identifies the complete set of host extensions on every participating node.</summary>
+    public BattleScopeParent(string version, Action<BattleScope> configure)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(version);
+        ArgumentNullException.ThrowIfNull(configure);
+        BuiltInVersion = $"1:{version}";
+        Shared = BattleScope.CreateShared(configure);
+    }
+
     private readonly object gate = new();
     private readonly Dictionary<(string Key, string Version), ScopeRegistration> catalog = new();
     private ImmutableDictionary<string, ScopeRegistration> current =

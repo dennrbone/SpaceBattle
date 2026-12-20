@@ -127,6 +127,8 @@ public sealed partial class GameProxy
             var order = orders[index];
             if (order.PlayerId != playerId)
                 return ReplyReceipt.WrongOrderPlayer;
+            if (!active.Battle.Accepts(order))
+                return ReplyReceipt.InvalidOrder;
             packet[index] = order;
         }
 

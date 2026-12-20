@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace SpaceBattle.Core;
 
 public enum ShipCollisionBehavior
@@ -43,6 +45,23 @@ public sealed record BattleConfig
     public ShipCollisionBehavior ShipCollisionBehavior { get; init; } = ShipCollisionBehavior.Destroy;
     public string? ShipCollisionRuleKey { get; init; }
     public IReadOnlyDictionary<string, string>? RuleConfigs { get; init; }
+
+    public BattleConfig WithRulesJson(string json)
+    {
+        try
+        {
+            var rules = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json,
+                new JsonSerializerOptions { AllowDuplicateProperties = false });
+            if (rules is null)
+                throw new FormatException("Expected a JSON object of rules.");
+            return this with { RuleConfigs = rules.ToDictionary(p => p.Key, p => p.Value.GetRawText(), StringComparer.Ordinal) };
+        }
+        catch (JsonException error)
+        {
+            throw new FormatException($"Invalid rules JSON. {error.Message}", error);
+        }
+    }
+
     [System.Text.Json.Serialization.JsonIgnore]
     public IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? CollisionStrategies { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]

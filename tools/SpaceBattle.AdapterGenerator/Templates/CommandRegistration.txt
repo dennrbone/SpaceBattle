@@ -1,2 +1,2 @@
         scope.RegisterCommand("Commands.{{CommandName}}",
-            (active, args) => new {{CommandType}}({{Arguments}}), [{{CompatibleRules}}], [{{Dependencies}}]);
+            (active, args) => new {{CommandType}}({{Arguments}}), [{{CompatibleRules}}], [{{Dependencies}}], [{{ArgumentTypes}}]);

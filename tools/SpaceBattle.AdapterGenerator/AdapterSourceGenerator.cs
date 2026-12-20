@@ -108,6 +108,7 @@ public sealed class AdapterSourceGenerator : IIncrementalGenerator
             ["Namespace"] = ns,
             ["Stem"] = stem,
             ["FactoryInterfaceName"] = factoryInterfaceName,
+            ["Accessibility"] = contract.DeclaredAccessibility == Accessibility.Public ? "public" : "internal",
             ["ContractType"] = contractType,
             ["Properties"] = properties.ToString().TrimEnd()
         };
@@ -127,6 +128,7 @@ public sealed class AdapterSourceGenerator : IIncrementalGenerator
         var constructor = command.InstanceConstructors[0];
         var argIndex = 0;
         var arguments = new List<string>();
+        var argumentTypes = new List<string>();
         var dependencies = new List<string>();
         foreach (var parameter in constructor.Parameters)
         {
@@ -135,12 +137,14 @@ public sealed class AdapterSourceGenerator : IIncrementalGenerator
                 var ns = parameter.Type.ContainingNamespace.ToDisplayString();
                 var stem = GetStem(parameter.Type.Name);
                 arguments.Add(SourceTemplates.RenderAdapterArgument(ns, stem, parameter.Type.Name, argIndex++));
+                argumentTypes.Add("typeof(global::SpaceBattle.Core.IGameItem)");
                 dependencies.Add($"\"{parameter.Type.Name}.AdapterFactory\"");
             }
             else if (HasAttribute(parameter, CommandParameterAttributeName))
             {
                 var type = parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
                 arguments.Add(SourceTemplates.RenderParameterArgument(type, argIndex++));
+                argumentTypes.Add($"typeof({type})");
             }
             else
             {
@@ -160,6 +164,7 @@ public sealed class AdapterSourceGenerator : IIncrementalGenerator
             ["CommandName"] = command.Name,
             ["CommandType"] = commandType,
             ["Arguments"] = string.Join(", ", arguments),
+            ["ArgumentTypes"] = string.Join(", ", argumentTypes),
             ["CompatibleRules"] = string.Join(", ", compatibleRules),
             ["Dependencies"] = string.Join(", ", dependencies)
         });

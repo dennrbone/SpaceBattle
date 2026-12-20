@@ -6,11 +6,8 @@ public sealed partial class Battle
 {
     internal BattleState Capture()
     {
-        var rules = config.RuleConfigs is null
-            ? new Dictionary<string, string>(StringComparer.Ordinal)
-            : new Dictionary<string, string>(config.RuleConfigs, StringComparer.Ordinal);
-        foreach (var rule in new[] { "Movement", "StraightMove", "RotateClockwise", "RotateCounterClockwise", "Fire", "Refuel", "Collisions.Ship" })
-            rules[rule] = JsonSerializer.Serialize(scope.Resolve<string[]>($"{rule}.config"));
+        var rules = scope.Rules.Keys.ToDictionary(rule => rule,
+            rule => JsonSerializer.Serialize(scope.Resolve<string[]>($"{rule}.config")), StringComparer.Ordinal);
 
         var collisionKeys = (config.VersionedCollisionStrategies?.Keys ?? config.CollisionStrategies?.Keys)?
             .Order(StringComparer.Ordinal).ToArray() ?? [];
@@ -64,10 +61,8 @@ public sealed partial class Battle
         GameState.Require(state.Step >= 0 && state.NextObjectId > 0 && state.MeteoriteSpawnIndex >= 0 &&
             state.MeteoriteSpawnIndex <= state.Step && Enum.IsDefined(state.Status) &&
             (state.Status == BattleStatus.Won) == state.WinnerPlayerId.HasValue, "Invalid counters or result.");
-        foreach (var rule in new[] { "Movement", "StraightMove", "RotateClockwise", "RotateCounterClockwise", "Fire", "Collisions.Ship" })
-            GameState.Require(state.Config!.RuleConfigs!.ContainsKey(rule), $"Missing rule '{rule}'.");
-
-        GameState.Require(state.Config!.MovementJson == state.Config.RuleConfigs!["Movement"] &&
+        GameState.Require(state.Config.RuleConfigs.TryGetValue("Movement", out var movement), "Missing rule 'Movement'.");
+        GameState.Require(state.Config.MovementJson == movement &&
             double.IsFinite(state.Config.ShipSpeed) && double.IsFinite(state.Config.RocketSpeed) &&
             double.IsFinite(state.Config.MeteoriteSpeed) && double.IsFinite(state.Config.RotationStepRadians) &&
             state.Config.MaxTransactionLogEntries > 0 &&
@@ -138,7 +133,7 @@ public sealed partial class Battle
         foreach (var command in state.Orders!)
         {
             GameState.Require(command is not null, "Missing queued command.");
-            restoredOrders.Add(command.ToOrder());
+            restoredOrders.Add(command.ToOrder(battle));
         }
 
         if (state.CommandQueue is { } queueState)

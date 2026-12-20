@@ -1,6 +1,7 @@
 namespace SpaceBattle.Core;
 
 [GenerateCommand]
+[CompatibleRule("RotateClockwise")]
 internal sealed class RotateClockwise(IRotatableObject target, RotationSettings settings) : ICommand
 {
     public void Execute()
@@ -12,6 +13,7 @@ internal sealed class RotateClockwise(IRotatableObject target, RotationSettings 
 }
 
 [GenerateCommand]
+[CompatibleRule("RotateCounterClockwise")]
 internal sealed class RotateCounterClockwise(IRotatableObject target, RotationSettings settings) : ICommand
 {
     public void Execute()
@@ -25,6 +27,7 @@ internal sealed class RotateCounterClockwise(IRotatableObject target, RotationSe
 public readonly record struct PendingRocket(int OwnerPlayerId, Vector2D Position, double Direction);
 
 [GenerateCommand]
+[CompatibleRule("Fire")]
 internal sealed class FireRocket(IArmedObject shooter) : ICommand
 {
     public void Execute() =>
@@ -34,6 +37,7 @@ internal sealed class FireRocket(IArmedObject shooter) : ICommand
 internal readonly record struct RocketAmmoCost(int Amount);
 
 [GenerateCommand]
+[CompatibleRule("Fire")]
 internal sealed class ConsumeRocket(IRocketMagazine target, RocketAmmoCost cost) : ICommand
 {
     public void Execute()

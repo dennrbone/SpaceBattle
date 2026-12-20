@@ -21,7 +21,6 @@ public static class BattleAgentEndpoint
         AllowDuplicateProperties = false,
         Converters =
         {
-            new JsonStringEnumConverter<BattleOrderKind>(allowIntegerValues: false),
             new JsonStringEnumConverter(JsonNamingPolicy.CamelCase, allowIntegerValues: false)
         }
     };
