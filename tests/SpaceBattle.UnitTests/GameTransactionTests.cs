@@ -919,6 +919,79 @@ public sealed class GameTransactionTests
     }
 
     [Fact]
+    public void OrdersFireAlwaysExecutesInSingleTransactionRollingBackAmmoWhenPendingRocketReadFails()
+    {
+        var failure = new InvalidOperationException("Armed adapter failed while reading PendingRocket.");
+        GameTransaction? observedDuringFire = null;
+        var shouldFail = true;
+
+        var battle = new Battle(new BattleConfig
+        {
+            Width = 10,
+            Height = 10,
+            RocketAmmoCost = 1,
+            InitialShips =
+            [
+                new(10, 1, new(2, 2), 0d, Fuel: 5, Rockets: 3),
+                new(20, 2, new(8, 8), Math.PI, Fuel: 5, Rockets: 3)
+            ]
+        }, scope =>
+        {
+            var innerFactory = scope.Resolve<IArmedObjectAdapterFactory>("IArmedObject.AdapterFactory");
+            scope.Register("IArmedObject.AdapterFactory", (active, _) => new InterceptingArmedFactory(
+                innerFactory,
+                () =>
+                {
+                    observedDuringFire = active.Transactions.Current;
+                    if (shouldFail)
+                        throw failure;
+                }));
+        });
+
+        // Failure while reading PendingRocket after ConsumeRocket must roll back ammo, rocket spawn, and RocketFired event.
+        battle.Submit(BattleOrder.Fire(1, 10));
+        Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => battle.ProcessNextCommand()));
+        Assert.NotNull(observedDuringFire);
+        Assert.False(battle.Transactions.HasActiveTransactions);
+        Assert.Equal(3, battle.GetSnapshot().Ships.Single(s => s.ShipId == 10).Rockets);
+        Assert.Empty(battle.GetSnapshot().Rockets);
+        Assert.DoesNotContain(battle.Events, e => e.Kind == BattleEventKind.RocketFired);
+        Assert.Empty(battle.Transactions.ChangeLog.Entries);
+
+        // When PendingRocket succeeds, ammo deduction, rocket creation, and RocketFired commit atomically in one transaction.
+        shouldFail = false;
+        observedDuringFire = null;
+        battle.Submit(BattleOrder.Fire(1, 10));
+        Assert.Equal(OrderResult.Executed, battle.ProcessNextCommand()!.Value.Result);
+        Assert.NotNull(observedDuringFire);
+        Assert.False(battle.Transactions.HasActiveTransactions);
+        Assert.Equal(2, battle.GetSnapshot().Ships.Single(s => s.ShipId == 10).Rockets);
+        Assert.Single(battle.GetSnapshot().Rockets);
+        Assert.Single(battle.Events, e => e.Kind == BattleEventKind.RocketFired);
+    }
+
+    private sealed class InterceptingArmedFactory(IArmedObjectAdapterFactory inner, Action onReadPending) : IArmedObjectAdapterFactory
+    {
+        public IArmedObject Create(IGameItem item) => new InterceptingArmed(inner.Create(item), onReadPending);
+    }
+
+    private sealed class InterceptingArmed(IArmedObject inner, Action onReadPending) : IArmedObject
+    {
+        public int PlayerId => inner.PlayerId;
+        public Vector2D Position => inner.Position;
+        public double Direction => inner.Direction;
+        public PendingRocket PendingRocket
+        {
+            get
+            {
+                onReadPending();
+                return inner.PendingRocket;
+            }
+            set => inner.PendingRocket = value;
+        }
+    }
+
+    [Fact]
     public void EnforcesSafeSnapshotBoundaryBoundedChangeLogPruningAndTransactionStateValidation()
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => new GameTransactionManager(0));

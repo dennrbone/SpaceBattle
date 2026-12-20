@@ -456,6 +456,95 @@ public sealed class GameStateTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => proxy.FreezeAsync());
     }
 
+    [Fact]
+    public void RefuelRuleIsCapturedInSnapshotOptionalForLegacyRestoreAndOrderMacrosResolveViaIoc()
+    {
+        // Default battle captures Refuel rule alongside other rules.
+        var defaultBattle = new Battle(new BattleConfig
+        {
+            Width = 10,
+            Height = 10,
+            RefuelEnabled = true,
+            MaxFuelTransfer = 3,
+            InitialShips =
+            [
+                new(10, 1, new(1, 1), 0, Fuel: 1),
+                new(11, 1, new(2, 1), 0, Fuel: 5, IsTanker: true),
+                new(20, 2, new(8, 8), Math.PI, Fuel: 5)
+            ]
+        });
+        var defaultCaptured = RoundTrip(GameState.Create(1, 1, 2, defaultBattle, 2));
+        Assert.Equal("""["Commands.TransferFuel"]""", defaultCaptured.Battle.Config.RuleConfigs!["Refuel"]);
+
+        // Custom Refuel rule (requiring fuel >= 2 before refueling) survives Capture -> JSON -> Restore.
+        var customConfig = new BattleConfig
+        {
+            Width = 10,
+            Height = 10,
+            MovementFuelCost = 2,
+            RefuelEnabled = true,
+            MaxFuelTransfer = 3,
+            RuleConfigs = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["Refuel"] = """["Commands.CheckFuel","Commands.TransferFuel"]"""
+            },
+            InitialShips =
+            [
+                new(10, 1, new(1, 1), 0, Fuel: 1),
+                new(11, 1, new(2, 1), 0, Fuel: 5, IsTanker: true),
+                new(12, 1, new(3, 1), 0, Fuel: 2),
+                new(20, 2, new(8, 8), Math.PI, Fuel: 5)
+            ]
+        };
+        var customState = RoundTrip(GameState.Create(2, 1, 2, new Battle(customConfig), 2));
+        Assert.Equal("""["Commands.CheckFuel","Commands.TransferFuel"]""", customState.Battle.Config.RuleConfigs!["Refuel"]);
+
+        var restoredCustom = customState.Restore(null);
+        restoredCustom.Submit(BattleOrder.Refuel(1, 10, 11, 2)); // ship 10 has Fuel 1 < 2 -> rejected by CheckFuel
+        Assert.Equal(OrderResult.InsufficientFuel, restoredCustom.ProcessNextCommand()!.Value.Result);
+        restoredCustom.Submit(BattleOrder.Refuel(1, 12, 11, 2)); // ship 12 has Fuel 2 >= 2 -> succeeds
+        Assert.Equal(OrderResult.Executed, restoredCustom.ProcessNextCommand()!.Value.Result);
+        Assert.Equal(4, restoredCustom.GetSnapshot().Ships.Single(s => s.ShipId == 12).Fuel);
+
+        // Legacy snapshot without "Refuel" in RuleConfigs remains valid and restores with default Refuel behavior.
+        var legacyRules = new Dictionary<string, string>(defaultCaptured.Battle.Config.RuleConfigs!, StringComparer.Ordinal);
+        Assert.True(legacyRules.Remove("Refuel"));
+        var legacyState = RoundTrip(defaultCaptured with
+        {
+            Battle = defaultCaptured.Battle with
+            {
+                Config = defaultCaptured.Battle.Config with { RuleConfigs = legacyRules }
+            }
+        });
+        legacyState.Validate();
+        var restoredLegacy = legacyState.Restore(null);
+        restoredLegacy.Submit(BattleOrder.Refuel(1, 10, 11, 2));
+        Assert.Equal(OrderResult.Executed, restoredLegacy.ProcessNextCommand()!.Value.Result);
+        Assert.Equal(3, restoredLegacy.GetSnapshot().Ships.Single(s => s.ShipId == 10).Fuel);
+
+        // Orders.<Kind>.Macro resolves through IoC Scope without a hardcoded order-kind switch.
+        var macroInvoked = false;
+        var iocBattle = new Battle(new BattleConfig
+        {
+            Width = 10,
+            Height = 10,
+            InitialShips =
+            [
+                new(10, 1, new(1, 1), 0, Fuel: 5),
+                new(20, 2, new(8, 8), Math.PI, Fuel: 5)
+            ]
+        });
+        iocBattle.Scope.Register("Orders.Move.Macro", (active, args) =>
+        {
+            macroInvoked = true;
+            return active.Resolve<ICommand>("Movement", ((Ship)args[1]).Item);
+        });
+        iocBattle.Submit(BattleOrder.Move(1, 10));
+        Assert.True(macroInvoked);
+        Assert.Equal(OrderResult.Executed, iocBattle.ProcessNextCommand()!.Value.Result);
+        Assert.Equal(new Vector2D(2, 1), iocBattle.GetSnapshot().Ships.Single(s => s.ShipId == 10).Position);
+    }
+
     private static GameState RoundTrip(GameState state) =>
         JsonSerializer.Deserialize<GameState>(JsonSerializer.SerializeToUtf8Bytes(state, GameState.Json), GameState.Json)!;
 

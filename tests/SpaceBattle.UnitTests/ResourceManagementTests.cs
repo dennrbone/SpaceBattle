@@ -443,11 +443,12 @@ public sealed class ResourceManagementTests
             var (_, m3) = await FinishBattleWithOrderAsync(scheduler, 3, workerIndex: 1);
             Assert.Equal(2, scheduler.ClosedBattleCount);
 
-            // Evicted battle 1 rejects old MessageId without re-executing anything.
+            // Evicted battle 1 rejects old MessageId without re-executing anything and cannot be restarted with StartBattle.
             var b1EventsBefore = b1.Events.Count;
             Assert.Equal(ReplyReceipt.UnknownBattle, scheduler.Receiver.Receive(1, 1, 0, m1, [BattleOrder.Move(1, 10)]));
             Assert.Null(scheduler.Receiver.GetBattleFinished(1, 1));
             Assert.Equal(b1EventsBefore, b1.Events.Count);
+            Assert.Throws<InvalidOperationException>(() => scheduler.StartBattle(1, 1, 2, CreateBattle()));
 
             // Battles 2 and 3 are still inside retention window.
             Assert.Equal(ReplyReceipt.Accepted, scheduler.Receiver.Receive(2, 1, 0, m2, [BattleOrder.Move(1, 10)]));
@@ -470,6 +471,7 @@ public sealed class ResourceManagementTests
             clock.Advance(TimeSpan.FromSeconds(20));
             Assert.Equal(ReplyReceipt.UnknownBattle, scheduler.Receiver.Receive(4, 1, 0, m4, [BattleOrder.Move(1, 10)]));
             Assert.Equal(0, scheduler.ClosedBattleCount);
+            Assert.Throws<InvalidOperationException>(() => scheduler.StartBattle(4, 1, 2, CreateBattle()));
 
             // Active battle 100, frozen migrating battle 101, and transferring battle 102 were NOT touched!
             Assert.Equal(ReplyReceipt.Accepted, scheduler.Receiver.Receive(100, 1, 0, activeMsg, [BattleOrder.Move(1, 10)]));
@@ -485,17 +487,30 @@ public sealed class ResourceManagementTests
         Assert.True(await transferTask.WaitAsync(TestTimeout));
         Assert.False(transferringGame.Completion.IsCompleted);
 
-        // Relinquishing a closed managed battle also cleans its closed-history entry.
+        // Relinquishing a closed managed battle cleans its closed-history entry and still allows RestoreBattle (round-trip migration),
+        // while StartBattle with that finished battleId remains forbidden.
         var finishedState = GameState.Create(50, 1, 2, CreateEndedBattle(), 2);
         var restoredFinished = scheduler.RestoreBattle(finishedState);
         restoredFinished.Resume();
         await restoredFinished.Completion.WaitAsync(TestTimeout);
         Assert.Equal(1, scheduler.ClosedBattleCount);
         await restoredFinished.FreezeAsync().WaitAsync(TestTimeout);
+        var capturedFinished = restoredFinished.CaptureState();
         scheduler.Relinquish(50, restoredFinished);
         Assert.Equal(0, scheduler.ClosedBattleCount);
+        Assert.Throws<InvalidOperationException>(() => scheduler.StartBattle(50, 1, 2, CreateBattle()));
+        var restoredFinishedAgain = scheduler.RestoreBattle(capturedFinished);
+        restoredFinishedAgain.Resume();
+        await restoredFinishedAgain.Completion.WaitAsync(TestTimeout);
 
+        // Relinquishing an active migrating battle allows restoring the same battleId back onto this scheduler.
+        var capturedMigrating = migratingGame.CaptureState();
         scheduler.Relinquish(101, migratingGame);
+        var returnedMigrating = scheduler.RestoreBattle(capturedMigrating);
+        returnedMigrating.Resume();
+        Assert.Equal(ReplyReceipt.Accepted, scheduler.Receiver.Receive(101, 1, 0, migratingMsg, [BattleOrder.Move(1, 10)]));
+        await returnedMigrating.StopAsync().WaitAsync(TestTimeout);
+
         await activeGame.StopAsync().WaitAsync(TestTimeout);
         await transferringGame.StopAsync().WaitAsync(TestTimeout);
     }

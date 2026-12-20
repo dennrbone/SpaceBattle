@@ -68,7 +68,7 @@ public sealed class BattleScheduler : IDisposable
         lock (lifecycle)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            if (games.ContainsKey(battleId) || closed.Contains(battleId))
+            if (games.ContainsKey(battleId) || closed.IsRetired(battleId))
                 throw new InvalidOperationException("The battle ID is already registered.");
 
             Worker owner;
