@@ -53,6 +53,8 @@ public sealed class MigrationComponentTests
         Assert.Equal(0, await first.SnapshotAsync());
         Assert.Equal(0, await second.SnapshotAsync());
         Assert.Equal("accepted", await first.ReplyAsync(0, id, order));
+        Assert.Equal("accepted", await first.ReplyAsync(0, id, new AgentOrder(10, "doubleMOVE")));
+        Assert.Equal("messageIdConflict", await first.ReplyAsync(0, id, new AgentOrder(10, BattleOrderKind.Move)));
         Assert.Equal("accepted", await second.ReplyAsync(0, Guid.NewGuid()));
         var step = await first.SnapshotAsync();
         Assert.Equal(step, await second.SnapshotAsync());
@@ -85,11 +87,26 @@ public sealed class MigrationComponentTests
     [Fact]
     public async Task RestartFinishesAnInterruptedTransferWithAQueuedExtendedOrder()
     {
+        var battle = new Battle(OcpOrderTests.Extensions(), OcpOrderTests.Settings);
+        battle.Submit(new BattleOrder(1, 10, "DoubleMove"));
+        var recovered = await RestartQueuedTransfer(battle, OcpOrderTests.Extensions);
+        Assert.Equal(new Vector2D(4, 1), recovered.Battle.Ships[0].Position);
+        Assert.Empty(recovered.Battle.CommandQueue!.Queue);
+    }
+
+    [Fact]
+    public async Task RepeatedParametersRetainTheirPositionsAcrossServerTransfer()
+    {
+        var recovered = await RestartQueuedTransfer(ParameterCodecTests.QueuedBattle(), ParameterCodecTests.Extensions);
+        Assert.Equal(123456, recovered.Battle.Ships[0].Fuel);
+        Assert.Empty(recovered.Battle.CommandQueue!.Queue);
+    }
+
+    private static async Task<GameState> RestartQueuedTransfer(Battle battle, Func<BattleScopeParent> extensions)
+    {
         var left = Directory.CreateTempSubdirectory().FullName;
         var right = Directory.CreateTempSubdirectory().FullName;
         var ticket = new TransferTicket(Guid.NewGuid(), 1, 0, 1, 1);
-        var battle = new Battle(OcpOrderTests.Extensions(), OcpOrderTests.Settings);
-        battle.Submit(new BattleOrder(1, 10, "DoubleMove"));
         var state = GameState.Create(1, 1, 2, battle, 2) with { Player1Login = "alice", Player2Login = "bob" };
         using (var store = new BattleStore(right, 1))
             await store.WriteAsync(BattleJournal.Empty(1).Change(ticket, TransferPhase.Staged) with
@@ -101,17 +118,15 @@ public sealed class MigrationComponentTests
             {
                 Ownership = LocalOwnership.Released, Epoch = 1, CurrentTransfer = ticket.TransferId, Snapshot = state
             });
-        await using var target = await Node.StartAsync(nodeId: 1, directory: right, scopeParent: OcpOrderTests.Extensions());
+        await using var target = await Node.StartAsync(nodeId: 1, directory: right, scopeParent: extensions());
         Assert.False(target.Scheduler.Receiver.IsParticipant(1, 1));
         await using var source = await Node.StartAsync(target.Client.BaseAddress!.AbsoluteUri, directory: left,
-            scopeParent: OcpOrderTests.Extensions());
+            scopeParent: extensions());
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         while (source.Service.GetStatus(1, ticket.TransferId)?.Phase != TransferPhase.Committed)
             await Task.Delay(10, timeout.Token);
         Assert.False(source.Scheduler.Receiver.IsParticipant(1, 1));
-        var recovered = await WaitAtTenAsync(target.Service);
-        Assert.Equal(new Vector2D(4, 1), recovered.Battle.Ships[0].Position);
-        Assert.Empty(recovered.Battle.CommandQueue!.Queue);
+        return await WaitAtTenAsync(target.Service);
     }
 
     [Fact]

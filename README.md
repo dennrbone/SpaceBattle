@@ -269,10 +269,27 @@ var result = battle.ProcessNextCommand(); // корабль 10: (4, 1), топл
 - Приказ связывает идентификатор с правилом. Для дополнительных данных задайте `Arguments`, чистую проверку `Accepts`, привязку объектов и параметров `Bind`, проверку состояния `Validate` и при необходимости `Execute`. Пример с числовым параметром — `TypedOrderParametersAndCustomCommandSurviveRestoration`. Для собственных типов аргументов зарегистрируйте `RegisterParameter<T>` с преобразованием в поддерживаемое `SerializedValue` значение и обратно.
 - Передайте `parent` в `SpaceBattle.Server.Program.Build(args, scopeParent: parent)` на каждом узле. Версия должна однозначно обозначать один и тот же набор расширений. В пакете `orders` отправьте `{"shipId":10,"kind":"DoubleMove"}`. Для обычного боя без расширения используйте стандартный родительский Scope и уберите ключ `DoubleMove` из JSON.
 
+### Совместимость приказов и снимков
+
+`BattleOrder.Kind` и `AgentOrder.Kind` имеют тип `OrderIdentifier`. Сравнения с `BattleOrderKind.Move` и `"Move"` работают в обе стороны без учёта регистра. Свойство `Value` и строка `kind` в JSON сохраняют исходное написание. Для повторного пакета с тем же `MessageId` допустима смена регистра идентификатора. Изменение другого поля приказа или порядка приказов вызывает конфликт.
+
+```csharp
+var order = BattleOrder.Move(1, 10);
+bool isMove = order.Kind == BattleOrderKind.Move && "move" == order.Kind;
+if (order.Kind.StandardKind is BattleOrderKind kind)
+{
+    // Здесь kind можно передать в код, который ожидает enum.
+}
+```
+
+Для старого `switch` используйте `switch (order.Kind.StandardKind)` и обработайте `case null` для расширений. У `DoubleMove` нет значения в enum, поэтому неявного преобразования из `Kind` в `BattleOrderKind` нет. Программы игроков нужно перекомпилировать.
+
+Для переносимых команд укажите типы аргументов в `RegisterCommand` или через генератор. Регистрируйте кодек один раз на объявленный тип. Например, два параметра `FuelAmount` с именем кодека `amount` получат ключи `amount` и `amount#1`. Ключи вычисляются по сигнатуре без учёта игровых объектов. Порядок свойств JSON значения не имеет. Старый ключ `transferAmount` для заправки сохранён.
+
 Для защиты запустите проверки изоляции трёх конфигураций, совместимости, отката второго перемещения, FIFO и UUID, WebSocket, переноса между потоками и двумя Kestrel-серверами:
 
 ```sh
-dotnet test --filter "FullyQualifiedName~OcpRuleTests|FullyQualifiedName~OcpOrderTests|FullyQualifiedName~DoubleMove|FullyQualifiedName~RestartFinishesAnInterruptedTransfer|FullyQualifiedName~AdapterGeneratorTests"
+dotnet test --filter "FullyQualifiedName~OcpRuleTests|FullyQualifiedName~OcpOrderTests|FullyQualifiedName~OrderIdentifierTests|FullyQualifiedName~ParameterCodecTests|FullyQualifiedName~RepeatedParametersRetain|FullyQualifiedName~DoubleMove|FullyQualifiedName~RestartFinishesAnInterruptedTransfer|FullyQualifiedName~AdapterGeneratorTests"
 ```
 
 ## Сквозной сценарий и демонстрация на защите

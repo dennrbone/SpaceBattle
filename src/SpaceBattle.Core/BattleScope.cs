@@ -10,11 +10,11 @@ public sealed class BattleScope
 
     private static readonly ThreadLocal<BattleScope?> current = new();
     private readonly Dictionary<string, RuleDefinition> rules = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, OrderDefinition> orders = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<OrderIdentifier, OrderDefinition> orders = [];
     private readonly Dictionary<string, CommandSignature> signatures = new(StringComparer.Ordinal);
     private readonly Dictionary<Type, ParameterCodec> codecs = [];
     internal IReadOnlyDictionary<string, RuleDefinition> Rules => Shared.rules;
-    internal IReadOnlyDictionary<string, OrderDefinition> Orders => Shared.orders;
+    internal IReadOnlyDictionary<OrderIdentifier, OrderDefinition> Orders => Shared.orders;
     internal IReadOnlyDictionary<Type, ParameterCodec> Codecs => Shared.codecs;
     private BattleScope Shared { get; }
     internal Battle Owner { get; } = null!;
@@ -125,14 +125,16 @@ public sealed class BattleScope
     {
         var targets = new List<IGameItem>();
         Dictionary<string, object>? parameters = null;
-        var paramIndex = 0;
-        foreach (var arg in args)
+        HashSet<string>? used = null;
+        for (var index = 0; index < args.Length; index++)
         {
+            var arg = args[index];
             if (arg is IGameItem item)
                 targets.Add(BufferedGameItem.Unwrap(item));
             else if (arg is not null)
             {
-                var (name, value) = ParameterCodec.Write(Codecs, arg, paramIndex++);
+                var type = TryGetSignature(key, out var signature) ? signature.Arguments[index] : arg.GetType();
+                var (name, value) = ParameterCodec.Write(Codecs, type, arg, used ??= new(StringComparer.Ordinal));
                 (parameters ??= new(StringComparer.Ordinal)).Add(name, value);
             }
         }
