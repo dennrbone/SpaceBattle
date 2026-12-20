@@ -5,14 +5,28 @@ namespace SpaceBattle.WebSockets;
 
 public sealed class BattleAgentSnapshots : IBattleSnapshotSink
 {
+    public const int DefaultMaxConnectionsPerPlayer = 32;
+
     private readonly object gate = new();
     private readonly Dictionary<(int BattleId, int PlayerId), AgentConnection> connections = new();
+    private readonly Dictionary<int, int> connectionsByPlayer = new();
     private readonly int outgoingCapacity;
+    private readonly int maxConnectionsPerPlayer;
 
-    public BattleAgentSnapshots(int outgoingCapacity = 8)
+    public BattleAgentSnapshots(int outgoingCapacity = 8, int maxConnectionsPerPlayer = DefaultMaxConnectionsPerPlayer)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(outgoingCapacity);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxConnectionsPerPlayer);
         this.outgoingCapacity = outgoingCapacity;
+        this.maxConnectionsPerPlayer = maxConnectionsPerPlayer;
+    }
+
+    public int MaxConnectionsPerPlayer => maxConnectionsPerPlayer;
+
+    public int GetPlayerConnectionCount(int playerId)
+    {
+        lock (gate)
+            return connectionsByPlayer.GetValueOrDefault(playerId);
     }
 
     public void Enqueue(BattleSnapshotRequest request)
@@ -40,7 +54,7 @@ public sealed class BattleAgentSnapshots : IBattleSnapshotSink
             connection.EnqueueSnapshot(request);
     }
 
-    internal AgentConnection Attach(int battleId, int playerId)
+    internal AgentConnection? TryAttach(int battleId, int playerId)
     {
         var connection = new AgentConnection(outgoingCapacity);
         var key = (battleId, playerId);
@@ -51,7 +65,11 @@ public sealed class BattleAgentSnapshots : IBattleSnapshotSink
             {
                 if (!connections.TryGetValue(key, out previous))
                 {
+                    var count = connectionsByPlayer.GetValueOrDefault(playerId);
+                    if (count >= maxConnectionsPerPlayer)
+                        return null;
                     connections.Add(key, connection);
+                    connectionsByPlayer[playerId] = count + 1;
                     return connection;
                 }
             }
@@ -75,7 +93,14 @@ public sealed class BattleAgentSnapshots : IBattleSnapshotSink
         {
             var key = (battleId, playerId);
             if (connections.GetValueOrDefault(key) == connection)
+            {
                 connections.Remove(key);
+                var remaining = connectionsByPlayer[playerId] - 1;
+                if (remaining == 0)
+                    connectionsByPlayer.Remove(playerId);
+                else
+                    connectionsByPlayer[playerId] = remaining;
+            }
         }
     }
 }

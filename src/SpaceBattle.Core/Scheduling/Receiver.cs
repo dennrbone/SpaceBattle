@@ -26,7 +26,7 @@ public sealed class Receiver
     public const int MaxOrdersPerReply = 32;
 
     private readonly ConcurrentDictionary<int, GameProxy> games;
-    private readonly ConcurrentDictionary<int, BattleReceipts> closed;
+    private readonly ClosedBattleHistory closed;
 
     private Func<int, int, int, Guid, IReadOnlyList<BattleOrder>, Task<(ReplyReceipt, int?)>>? durableAdmission;
 
@@ -42,7 +42,7 @@ public sealed class Receiver
         return new((receipt, expected));
     }
 
-    internal Receiver(ConcurrentDictionary<int, GameProxy> games, ConcurrentDictionary<int, BattleReceipts> closed)
+    internal Receiver(ConcurrentDictionary<int, GameProxy> games, ClosedBattleHistory closed)
     {
         this.games = games;
         this.closed = closed;
@@ -61,7 +61,7 @@ public sealed class Receiver
         expectedReplyToStep = null;
         if (games.TryGetValue(battleId, out var game))
             return game.Receive(playerId, replyToStep, messageId, orders, out expectedReplyToStep);
-        if (closed.TryGetValue(battleId, out var receipts))
+        if (closed.TryGet(battleId, out var receipts))
             return receipts.Check(playerId, replyToStep, messageId, orders) ?? ReplyReceipt.BattleClosed;
         return ReplyReceipt.UnknownBattle;
     }
@@ -71,7 +71,7 @@ public sealed class Receiver
 
     public Task<BattleFinished>? GetBattleFinished(int battleId, int playerId) =>
         games.TryGetValue(battleId, out var game) ? game.ObserveFinish(playerId) :
-        closed.TryGetValue(battleId, out var receipts) ? receipts.ObserveFinish(playerId) : null;
+        closed.TryGet(battleId, out var receipts) ? receipts.ObserveFinish(playerId) : null;
 
     public BattleSnapshotRequest? GetOpenRequest(int battleId, int playerId) =>
         games.TryGetValue(battleId, out var game) && game.IsParticipant(playerId) ? game.ReadOpenRequest() : null;
@@ -112,6 +112,96 @@ internal sealed class BattleReceipts(int player1Id, int player2Id)
         accepted.Add((packet.PlayerId, packet.MessageId), packet);
         inOrder.Add(packet);
     }
+}
+
+internal sealed class ClosedBattleHistory(TimeProvider clock, TimeSpan retention, int maxEntries)
+{
+    private readonly object gate = new();
+    private readonly Dictionary<int, Entry> entries = new();
+    private readonly LinkedList<int> order = new();
+
+    public int Count
+    {
+        get
+        {
+            lock (gate)
+                return entries.Count;
+        }
+    }
+
+    public void Add(int battleId, BattleReceipts receipts)
+    {
+        lock (gate)
+        {
+            PruneLocked();
+            var node = order.AddLast(battleId);
+            entries.Add(battleId, new Entry(receipts, clock.GetTimestamp(), node));
+            while (entries.Count > maxEntries)
+            {
+                var oldest = order.First!;
+                order.RemoveFirst();
+                entries.Remove(oldest.Value);
+            }
+        }
+    }
+
+    public bool Contains(int battleId)
+    {
+        lock (gate)
+        {
+            PruneLocked();
+            return entries.ContainsKey(battleId);
+        }
+    }
+
+    public bool TryGet(int battleId, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out BattleReceipts? receipts)
+    {
+        lock (gate)
+        {
+            PruneLocked();
+            if (entries.TryGetValue(battleId, out var entry))
+            {
+                receipts = entry.Receipts;
+                return true;
+            }
+
+            receipts = null;
+            return false;
+        }
+    }
+
+    public void Remove(int battleId)
+    {
+        lock (gate)
+        {
+            if (entries.Remove(battleId, out var entry))
+                order.Remove(entry.Node);
+        }
+    }
+
+    public int Prune()
+    {
+        lock (gate)
+        {
+            var before = entries.Count;
+            PruneLocked();
+            return before - entries.Count;
+        }
+    }
+
+    private void PruneLocked()
+    {
+        while (order.First is { } oldest)
+        {
+            var entry = entries[oldest.Value];
+            if (clock.GetElapsedTime(entry.ClosedTimestamp) < retention)
+                break;
+            order.RemoveFirst();
+            entries.Remove(oldest.Value);
+        }
+    }
+
+    private sealed record Entry(BattleReceipts Receipts, long ClosedTimestamp, LinkedListNode<int> Node);
 }
 
 internal sealed record QueuedPacket(int PlayerId, int ReplyToStep, Guid MessageId, BattleOrder[] Orders)

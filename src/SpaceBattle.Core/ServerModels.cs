@@ -2,7 +2,7 @@ namespace SpaceBattle.Core;
 
 public sealed record PlayerAccount(int PlayerId, string Login, int Rating);
 
-public sealed record AuthSession(Guid Token, int PlayerId, string Login);
+public sealed record AuthSession(Guid Token, int PlayerId, string Login, DateTimeOffset? ExpiresAt = null);
 
 public enum ProgramStatus
 {

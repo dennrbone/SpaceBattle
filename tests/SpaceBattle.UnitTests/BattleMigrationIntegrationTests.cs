@@ -38,7 +38,8 @@ public sealed class BattleMigrationIntegrationTests
         Assert.Equal("accepted", await a.ReplyAsync(100, first, AliceTurn));
         var waiting = await source.WaitForStepAsync(id, 110);
         Assert.Equal(100, waiting.OpenRequest!.Snapshot.Step);
-        Assert.Null(waiting.ReplyTimeout);
+        Assert.Equal(BattleScheduler.DefaultReplyTimeout, waiting.ReplyTimeout);
+        Assert.InRange(waiting.WaitRemaining!.Value, TimeSpan.Zero, BattleScheduler.DefaultReplyTimeout);
 
         var transferId = Guid.NewGuid();
         Assert.Equal("Committed", Phase(await source.MoveAsync(id, target, transferId)));

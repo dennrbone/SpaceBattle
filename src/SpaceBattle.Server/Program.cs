@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using SpaceBattle.Core;
 using SpaceBattle.WebSockets;
 
@@ -6,21 +7,24 @@ namespace SpaceBattle.Server;
 
 public static class Program
 {
+    public const long DefaultMaxConcurrentConnections = 1024;
+
     public static Task Main(string[] args) => Build(args).RunAsync();
 
     public static WebApplication Build(string[] args,
         IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? collisionStrategies = null,
-        BattleScopeParent? scopeParent = null) =>
-        Build(args, ToVersioned(collisionStrategies), null, scopeParent);
+        BattleScopeParent? scopeParent = null, TimeProvider? timeProvider = null) =>
+        Build(args, ToVersioned(collisionStrategies), null, scopeParent, timeProvider);
 
     public static WebApplication Build(string[] args,
         IReadOnlyDictionary<string, CollisionStrategyRegistration>? collisionStrategies,
-        BattleScopeParent? scopeParent = null) =>
-        Build(args, collisionStrategies, null, scopeParent);
+        BattleScopeParent? scopeParent = null, TimeProvider? timeProvider = null) =>
+        Build(args, collisionStrategies, null, scopeParent, timeProvider);
 
     internal static WebApplication Build(string[] args,
         IReadOnlyDictionary<string, CollisionStrategyRegistration>? collisionStrategies,
-        Func<IBattleSnapshotSink, IBattleSnapshotSink>? decorateSnapshots, BattleScopeParent? scopeParent = null)
+        Func<IBattleSnapshotSink, IBattleSnapshotSink>? decorateSnapshots, BattleScopeParent? scopeParent = null,
+        TimeProvider? timeProvider = null)
     {
         var builder = WebApplication.CreateBuilder(args);
         var settings = builder.Configuration.GetSection("BattleServer");
@@ -28,17 +32,39 @@ public static class Program
         var port = settings.GetValue("Port", 5080);
         var workers = settings.GetValue("Workers", 4);
         var incomingCapacity = settings.GetValue("IncomingCapacity", 2);
-        var snapshots = new BattleAgentSnapshots(settings.GetValue("OutgoingCapacity", 8));
-        var replyTimeout = settings.GetValue<int?>("ReplyTimeoutMs") is int timeoutMs ? TimeSpan.FromMilliseconds(timeoutMs) : (TimeSpan?)null;
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(replyTimeout ?? TimeSpan.FromSeconds(1), TimeSpan.Zero);
+        var maxConnectionsPerPlayer = settings.GetValue("MaxConnectionsPerPlayer",
+            BattleAgentSnapshots.DefaultMaxConnectionsPerPlayer);
+        var snapshots = new BattleAgentSnapshots(settings.GetValue("OutgoingCapacity", 8), maxConnectionsPerPlayer);
+        var replyTimeout = ParseReplyTimeout(settings.GetValue<int?>("ReplyTimeoutMs"));
+        var maxConcurrentConnections = settings.GetValue("MaxConcurrentConnections", DefaultMaxConcurrentConnections);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxConcurrentConnections);
+        var maxConcurrentUpgradedConnections = settings.GetValue("MaxConcurrentUpgradedConnections", maxConcurrentConnections);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxConcurrentUpgradedConnections);
+        var sessionLifetime = TimeSpan.FromMilliseconds(settings.GetValue("SessionLifetimeMs",
+            (int)SpaceBattleServer.DefaultSessionLifetime.TotalMilliseconds));
+        var maxSessionsPerPlayer = settings.GetValue("MaxSessionsPerPlayer",
+            SpaceBattleServer.DefaultMaxSessionsPerPlayer);
+        var closedBattleRetention = TimeSpan.FromMilliseconds(settings.GetValue("ClosedBattleRetentionMs",
+            (int)BattleScheduler.DefaultClosedBattleRetention.TotalMilliseconds));
+        var maxClosedBattles = settings.GetValue("MaxClosedBattles", BattleScheduler.DefaultMaxClosedBattles);
+        var clock = timeProvider ?? TimeProvider.System;
 
-        builder.WebHost.ConfigureKestrel(options => options.Listen(address, port, listener =>
+        builder.WebHost.ConfigureKestrel(options =>
         {
-            if (settings["CertificatePath"] is { Length: > 0 } path)
-                listener.UseHttps(path, settings["CertificatePassword"]);
-        }));
+            options.Limits.MaxConcurrentConnections = maxConcurrentConnections;
+            options.Limits.MaxConcurrentUpgradedConnections = maxConcurrentUpgradedConnections;
+            options.Listen(address, port, listener =>
+            {
+                if (settings["CertificatePath"] is { Length: > 0 } path)
+                    listener.UseHttps(path, settings["CertificatePassword"]);
+            });
+        });
 
-        var server = new SpaceBattleServer();
+        var server = new SpaceBattleServer(
+            timeProvider: clock,
+            sessionLifetime: sessionLifetime,
+            maxSessionsPerPlayer: maxSessionsPerPlayer);
+        builder.Services.AddSingleton(server);
         var players = new Dictionary<int, string>();
         var users = settings.GetSection("Players").GetChildren().OrderBy(section => int.Parse(section.Key)).ToArray();
         if (users.Length == 0)
@@ -61,7 +87,7 @@ public static class Program
         var sink = decorateSnapshots?.Invoke(snapshots) ?? snapshots;
         var battleParent = scopeParent ?? new BattleScopeParent();
         builder.Services.AddSingleton(_ => new BattleScheduler(workers, sink, replyTimeout ?? Timeout.InfiniteTimeSpan,
-            TimeProvider.System, incomingCapacity, battleParent));
+            clock, incomingCapacity, battleParent, closedBattleRetention, maxClosedBattles));
         if (migration is not null)
         {
             builder.Services.AddSingleton(services => new BattleMigration(migration, services.GetRequiredService<BattleScheduler>(),
@@ -103,8 +129,19 @@ public static class Program
 
         app.UseWebSockets();
         app.MapPost("/sessions", (LoginRequest request) => Login(server, request));
+        app.MapDelete("/sessions", (HttpContext context) => RevokeSession(server, context));
         app.MapBattleAgents(server, scheduler, snapshots, service is null ? null : service.GetReconnectAddress);
         return app;
+    }
+
+    private static TimeSpan? ParseReplyTimeout(int? timeoutMs)
+    {
+        if (timeoutMs is null)
+            return BattleScheduler.DefaultReplyTimeout;
+        if (timeoutMs == Timeout.Infinite)
+            return null;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(timeoutMs.Value, "ReplyTimeoutMs");
+        return TimeSpan.FromMilliseconds(timeoutMs.Value);
     }
 
     private static string ReadPassword(IConfiguration settings, string key)
@@ -129,6 +166,14 @@ public static class Program
             return Results.Unauthorized();
         }
     }
+
+    private static IResult RevokeSession(SpaceBattleServer server, HttpContext context) =>
+        AuthenticationHeaderValue.TryParse(context.Request.Headers.Authorization, out var header)
+        && header.Scheme.Equals("Bearer", StringComparison.OrdinalIgnoreCase)
+        && Guid.TryParse(header.Parameter, out var token)
+        && server.RevokeSession(token)
+            ? Results.NoContent()
+            : Results.Unauthorized();
 
     private static IReadOnlyDictionary<string, CollisionStrategyRegistration>? ToVersioned(
         IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies) =>
