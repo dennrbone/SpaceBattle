@@ -12,22 +12,35 @@ public sealed partial class Battle
         foreach (var rule in new[] { "Movement", "StraightMove", "RotateClockwise", "RotateCounterClockwise", "Fire", "Collisions.Ship" })
             rules[rule] = JsonSerializer.Serialize(scope.Resolve<string[]>($"{rule}.config"));
 
+        var collisionKeys = (config.VersionedCollisionStrategies?.Keys ?? config.CollisionStrategies?.Keys)?
+            .Order(StringComparer.Ordinal).ToArray() ?? [];
         var settings = config with
         {
             RuleConfigs = rules,
             MovementJson = rules["Movement"],
             CollisionStrategies = null,
+            VersionedCollisionStrategies = null,
             InitialShips = config.InitialShips.ToArray(),
             MeteoriteSpawns = config.MeteoriteSpawns.ToArray()
         };
-        var frame = CaptureFrame(0);
-        return new BattleState(settings, config.CollisionStrategies?.Keys.Order(StringComparer.Ordinal).ToArray() ?? [],
+        var frame = CaptureFrame(0, 0);
+        return new BattleState(settings, collisionKeys,
             frame.Step, frame.Status, frame.WinnerPlayerId, frame.NextObjectId, frame.MeteoriteSpawnIndex,
-            frame.Ships, frame.Rockets, frame.Meteorites, frame.Orders, frame.Events, scope.CaptureRegistrations());
+            frame.Ships, frame.Rockets, frame.Meteorites, frame.Orders, frame.Events, scope.CaptureRegistrations(),
+            frame.CommandQueue, frame.Transactions);
     }
 
-    internal BattleFrame CaptureFrame(int fromEvent) =>
-        new(step, Status, WinnerPlayerId, nextObjectId, meteoriteSpawnIndex,
+    internal BattleFrame CaptureFrame(int fromEvent, long afterTransactionId = 0)
+    {
+        var transactions = scope.Transactions.Capture(afterTransactionId);
+        var serializedQueue = CommandGraphSerializer.Serialize(this, commandQueue);
+        var legacyOrders = commandQueue
+            .Select(command => GetCommandDescriptor(command).SourceOrder)
+            .OfType<BattleOrder>()
+            .Select(OrderState.From)
+            .ToArray();
+
+        return new(step, Status, WinnerPlayerId, nextObjectId, meteoriteSpawnIndex,
             ships.Values.Select(ship => new ShipState(ship.Id, ship.PlayerId, ship.Position, ship.Direction,
                 (double)ship.Item.GetValue("Speed"), (double)ship.Item.GetValue("BaseDirection"),
                 (int)ship.Item.GetValue("DirectionStep"), ship.Fuel, ship.Rockets, ship.IsTanker, ship.IsActive,
@@ -36,10 +49,13 @@ public sealed partial class Battle
                 rocket.Direction, (double)rocket.Item.GetValue("Speed"))).ToArray(),
             meteorites.Select(meteorite => new MeteoriteState(meteorite.Id, meteorite.Position,
                 meteorite.Direction, (double)meteorite.Item.GetValue("Speed"))).ToArray(),
-            orders.Select(OrderState.From).ToArray(), events.GetRange(fromEvent, events.Count - fromEvent).ToArray());
+            legacyOrders, events.GetRange(fromEvent, events.Count - fromEvent).ToArray(),
+            serializedQueue, transactions);
+    }
 
     internal static Battle Restore(BattleState state, IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies,
-        Action<BattleScope>? configureScope = null, BattleScopeParent? scopeParent = null)
+        Action<BattleScope>? configureScope = null, BattleScopeParent? scopeParent = null,
+        IReadOnlyDictionary<string, CollisionStrategyRegistration>? versionedStrategies = null)
     {
         GameState.Require(state.Config is not null && state.Config.InitialShips is not null && state.Config.MeteoriteSpawns is not null &&
             state.Config.RuleConfigs is not null && state.CollisionStrategyKeys is not null && state.Ships is not null &&
@@ -54,21 +70,34 @@ public sealed partial class Battle
         GameState.Require(state.Config!.MovementJson == state.Config.RuleConfigs!["Movement"] &&
             double.IsFinite(state.Config.ShipSpeed) && double.IsFinite(state.Config.RocketSpeed) &&
             double.IsFinite(state.Config.MeteoriteSpeed) && double.IsFinite(state.Config.RotationStepRadians) &&
+            state.Config.MaxTransactionLogEntries > 0 &&
             state.Config.InitialShips.All(ship => ship is not null && double.IsFinite(ship.Direction) &&
                 (ship.Speed is null || double.IsFinite(ship.Speed.Value))) &&
             state.Config.MeteoriteSpawns.All(spawn => spawn is not null && double.IsFinite(spawn.Direction)),
             "Invalid battle configuration.");
 
-        var factories = new Dictionary<string, Func<IReadOnlyList<Ship>, ICommand>>(StringComparer.Ordinal);
+        var registrations = new Dictionary<string, CollisionStrategyRegistration>(StringComparer.Ordinal);
         foreach (var key in state.CollisionStrategyKeys!)
         {
-            if (string.IsNullOrEmpty(key) || strategies is null || !strategies.TryGetValue(key, out var factory) ||
-                !factories.TryAdd(key, factory))
+            CollisionStrategyRegistration? registration = null;
+            if (!string.IsNullOrEmpty(key))
+            {
+                if (versionedStrategies is not null && versionedStrategies.TryGetValue(key, out var explicitRegistration))
+                    registration = explicitRegistration;
+                else if (strategies is not null && strategies.TryGetValue(key, out var factory))
+                    registration = new CollisionStrategyRegistration("1", factory);
+            }
+
+            if (registration is null || !registrations.TryAdd(key, registration))
                 throw new InvalidDataException($"Collision strategy '{key}' is unavailable.");
         }
 
-        var battle = new Battle(state.Config! with { CollisionStrategies = factories }, configureScope, scopeParent,
-            state.Scope, restoring: true)
+        var restoredConfig = state.Config! with
+        {
+            CollisionStrategies = null,
+            VersionedCollisionStrategies = registrations.Count > 0 ? registrations : null
+        };
+        var battle = new Battle(restoredConfig, configureScope, scopeParent, state.Scope, restoring: true)
         {
             step = state.Step,
             Status = state.Status,
@@ -105,11 +134,27 @@ public sealed partial class Battle
             battle.meteorites.Add(new Meteorite(battle.scope, saved.Id, saved.Position, saved.Direction, saved.Speed));
         }
 
+        var restoredOrders = new List<BattleOrder>(state.Orders!.Length);
         foreach (var command in state.Orders!)
         {
             GameState.Require(command is not null, "Missing queued command.");
-            battle.orders.Enqueue(command.ToOrder());
+            restoredOrders.Add(command.ToOrder());
         }
+
+        if (state.CommandQueue is { } queueState)
+        {
+            foreach (var command in CommandGraphSerializer.Deserialize(battle, queueState))
+                battle.commandQueue.Enqueue(command);
+        }
+        else
+        {
+            foreach (var order in restoredOrders)
+                battle.commandQueue.Enqueue(battle.BuildOrderCommand(order));
+        }
+
+        if (state.Transactions is { } transactions)
+            battle.scope.Transactions.Restore(transactions);
+
         battle.events.Clear();
         foreach (var entry in state.Events!)
         {
@@ -124,5 +169,5 @@ public sealed partial class Battle
                 double.IsFinite(direction) && double.IsFinite(speed) && speed >= 0, "Invalid projectile or meteorite state.");
     }
 
-    internal int PendingOrders => orders.Count;
+    internal int PendingOrders => commandQueue.Count;
 }

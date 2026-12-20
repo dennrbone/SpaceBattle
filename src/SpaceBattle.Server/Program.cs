@@ -11,10 +11,15 @@ public static class Program
     public static WebApplication Build(string[] args,
         IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? collisionStrategies = null,
         BattleScopeParent? scopeParent = null) =>
+        Build(args, ToVersioned(collisionStrategies), null, scopeParent);
+
+    public static WebApplication Build(string[] args,
+        IReadOnlyDictionary<string, CollisionStrategyRegistration>? collisionStrategies,
+        BattleScopeParent? scopeParent = null) =>
         Build(args, collisionStrategies, null, scopeParent);
 
     internal static WebApplication Build(string[] args,
-        IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? collisionStrategies,
+        IReadOnlyDictionary<string, CollisionStrategyRegistration>? collisionStrategies,
         Func<IBattleSnapshotSink, IBattleSnapshotSink>? decorateSnapshots, BattleScopeParent? scopeParent = null)
     {
         var builder = WebApplication.CreateBuilder(args);
@@ -124,6 +129,13 @@ public static class Program
             return Results.Unauthorized();
         }
     }
+
+    private static IReadOnlyDictionary<string, CollisionStrategyRegistration>? ToVersioned(
+        IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies) =>
+        strategies?.ToDictionary(
+            entry => entry.Key,
+            entry => new CollisionStrategyRegistration("1", entry.Value),
+            StringComparer.Ordinal);
 
     private sealed record LoginRequest(string Login, string Password);
 }

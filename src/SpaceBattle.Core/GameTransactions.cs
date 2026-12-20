@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 
 namespace SpaceBattle.Core;
 
@@ -9,22 +10,62 @@ public enum GameTransactionState
     RolledBack
 }
 
+public sealed class GameTransactionConflictException(string message) : InvalidOperationException(message);
+
 public sealed record GameTransactionChange(
     long TransactionId,
     string ObjectId,
     string PropertyKey,
     object NewValue);
 
+public sealed record TransactionChangeState(
+    long TransactionId,
+    string ObjectId,
+    string PropertyKey,
+    SerializedValue NewValue);
+
+public sealed record TransactionState(
+    long LastTransactionId,
+    long CommitSequence,
+    TransactionChangeState[] ChangeLog);
+
 public sealed class GameTransactionLog
 {
     private readonly List<GameTransactionChange> entries = [];
 
+    public GameTransactionLog(int maxEntries = GameTransactionManager.DefaultMaxChangeLogEntries)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxEntries);
+        MaxEntries = maxEntries;
+    }
+
+    public int MaxEntries { get; }
     public IReadOnlyList<GameTransactionChange> Entries => entries;
 
     public IReadOnlyList<GameTransactionChange> GetTransactionChanges(long transactionId) =>
         entries.Where(entry => entry.TransactionId == transactionId).ToArray();
 
-    internal void AppendRange(IEnumerable<GameTransactionChange> changes) => entries.AddRange(changes);
+    internal void AppendRange(IEnumerable<GameTransactionChange> changes)
+    {
+        entries.AddRange(changes);
+        TrimToLimit();
+    }
+
+    internal int PruneThrough(long transactionId) =>
+        entries.RemoveAll(entry => entry.TransactionId <= transactionId);
+
+    internal void Restore(IEnumerable<GameTransactionChange> restored)
+    {
+        entries.Clear();
+        entries.AddRange(restored);
+        TrimToLimit();
+    }
+
+    private void TrimToLimit()
+    {
+        if (entries.Count > MaxEntries)
+            entries.RemoveRange(0, entries.Count - MaxEntries);
+    }
 }
 
 public sealed class BufferedGameItem : IGameItem
@@ -71,16 +112,21 @@ public sealed class BufferedGameItem : IGameItem
 public sealed class GameTransaction : IDisposable
 {
     private readonly GameTransaction? parent;
+    private readonly long baseVersion;
     private readonly Dictionary<IGameItem, Dictionary<string, object>> pending = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<IGameItem, Dictionary<string, long>> readVersions = new(ReferenceEqualityComparer.Instance);
     private readonly List<GameTransactionChange> changes = [];
     private readonly List<Action> commitActions = [];
+    private readonly List<Action> notificationActions = [];
     private int activeChildren;
 
-    internal GameTransaction(GameTransactionManager manager, GameTransaction? parent, long id)
+    internal GameTransaction(GameTransactionManager manager, GameTransaction? parent, long id, long baseVersion)
     {
         Manager = manager;
         this.parent = parent;
         Id = id;
+        this.baseVersion = baseVersion;
+        Manager.RegisterActive();
     }
 
     public long Id { get; }
@@ -109,6 +155,13 @@ public sealed class GameTransaction : IDisposable
         commitActions.Add(action);
     }
 
+    public void OnNotification(Action action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        EnsureActive();
+        notificationActions.Add(action);
+    }
+
     public void Commit()
     {
         EnsureActive();
@@ -117,9 +170,10 @@ public sealed class GameTransaction : IDisposable
         if (parent is not null && parent.State != GameTransactionState.Active)
             throw new InvalidOperationException("Cannot commit a nested transaction whose parent is no longer active.");
 
-        State = GameTransactionState.Committed;
         if (parent is not null)
         {
+            State = GameTransactionState.Committed;
+            Manager.UnregisterActive();
             parent.activeChildren--;
             foreach (var (target, values) in pending)
             {
@@ -127,37 +181,71 @@ public sealed class GameTransaction : IDisposable
                 foreach (var (key, value) in values)
                     parentValues[key] = value;
             }
+            foreach (var (target, versions) in readVersions)
+            {
+                var parentReads = parent.GetOrCreateReads(target);
+                foreach (var (key, version) in versions)
+                    parentReads.TryAdd(key, version);
+            }
 
             parent.changes.AddRange(changes);
             parent.commitActions.AddRange(commitActions);
+            parent.notificationActions.AddRange(notificationActions);
             pending.Clear();
+            readVersions.Clear();
             commitActions.Clear();
+            notificationActions.Clear();
             return;
         }
 
-        foreach (var (target, values) in pending)
-        {
-            foreach (var (key, value) in values)
-                target.SetValue(key, value);
-        }
+        ValidateNoConflicts();
+        ApplyAtomically();
+
+        if (pending.Count > 0)
+            Manager.RecordCommittedVersions(pending);
 
         Manager.ChangeLog.AppendRange(changes);
-        var callbacks = commitActions.ToArray();
+        State = GameTransactionState.Committed;
+        Manager.UnregisterActive();
+
+        var mandatory = commitActions.ToArray();
+        var notifications = notificationActions.ToArray();
         pending.Clear();
+        readVersions.Clear();
         commitActions.Clear();
-        foreach (var callback in callbacks)
-            callback();
+        notificationActions.Clear();
+
+        foreach (var action in mandatory)
+            action();
+
+        List<Exception>? errors = null;
+        foreach (var notification in notifications)
+        {
+            try
+            {
+                notification();
+            }
+            catch (Exception error)
+            {
+                (errors ??= []).Add(error);
+            }
+        }
+
+        GameTransactionManager.ThrowNotificationErrors(errors);
     }
 
     public void Rollback()
     {
         EnsureActive();
         State = GameTransactionState.RolledBack;
+        Manager.UnregisterActive();
         if (parent is not null)
             parent.activeChildren--;
         pending.Clear();
+        readVersions.Clear();
         changes.Clear();
         commitActions.Clear();
+        notificationActions.Clear();
     }
 
     public void Dispose()
@@ -179,11 +267,101 @@ public sealed class GameTransaction : IDisposable
         changes.Add(new GameTransactionChange(Id, Manager.GetObjectId(target), key, value));
     }
 
+    private void ValidateNoConflicts()
+    {
+        foreach (var (target, versions) in readVersions)
+        {
+            foreach (var (key, observed) in versions)
+            {
+                if (Manager.GetPropertyVersion(target, key) != observed)
+                    AbortConflict(target, key);
+            }
+        }
+
+        foreach (var (target, values) in pending)
+        {
+            foreach (var key in values.Keys)
+            {
+                if (Manager.GetPropertyVersion(target, key) > baseVersion)
+                    AbortConflict(target, key);
+            }
+        }
+    }
+
+    private void AbortConflict(IGameItem target, string key)
+    {
+        var objectId = Manager.GetObjectId(target);
+        Rollback();
+        throw new GameTransactionConflictException($"Transaction {Id} conflicted on '{objectId}.{key}'.");
+    }
+
+    private void ApplyAtomically()
+    {
+        var applied = new List<(IGameItem Target, string Key, bool Existed, object? Previous)>();
+        try
+        {
+            foreach (var (target, values) in pending)
+            {
+                foreach (var (key, value) in values)
+                {
+                    var existed = TryReadCommitted(target, key, out var previous);
+                    target.SetValue(key, value);
+                    applied.Add((target, key, existed, previous));
+                }
+            }
+        }
+        catch
+        {
+            for (var i = applied.Count - 1; i >= 0; i--)
+            {
+                var entry = applied[i];
+                if (entry.Existed)
+                    entry.Target.SetValue(entry.Key, entry.Previous!);
+                else if (entry.Target is GameItem gameItem)
+                    gameItem.RemoveValue(entry.Key);
+            }
+
+            Rollback();
+            throw;
+        }
+    }
+
+    private static bool TryReadCommitted(IGameItem target, string key, out object? previous)
+    {
+        if (target is GameItem gameItem)
+            return gameItem.TryGetValue(key, out previous);
+
+        try
+        {
+            previous = target.GetValue(key);
+            return true;
+        }
+        catch (KeyNotFoundException)
+        {
+            previous = null;
+            return false;
+        }
+    }
+
+    private bool TryReadPending(IGameItem target, string key, out object value)
+    {
+        if (pending.TryGetValue(target, out var values) && values.TryGetValue(key, out value!))
+            return true;
+        if (parent is not null)
+            return parent.TryReadPending(target, key, out value);
+        value = null!;
+        return false;
+    }
+
     private object ReadValue(IGameItem target, string key)
     {
-        if (pending.TryGetValue(target, out var values) && values.TryGetValue(key, out var value))
+        if (TryReadPending(target, key, out var value))
             return value;
-        return parent is not null ? parent.ReadValue(target, key) : target.GetValue(key);
+
+        var version = Manager.GetPropertyVersion(target, key);
+        var result = target.GetValue(key);
+        GetOrCreateReads(target).TryAdd(key, version);
+        return result;
     }
 
     private Dictionary<string, object> GetOrCreatePending(IGameItem target)
@@ -197,6 +375,17 @@ public sealed class GameTransaction : IDisposable
         return values;
     }
 
+    private Dictionary<string, long> GetOrCreateReads(IGameItem target)
+    {
+        if (!readVersions.TryGetValue(target, out var versions))
+        {
+            versions = new Dictionary<string, long>(StringComparer.Ordinal);
+            readVersions[target] = versions;
+        }
+
+        return versions;
+    }
+
     private void EnsureActive()
     {
         if (State != GameTransactionState.Active)
@@ -206,16 +395,51 @@ public sealed class GameTransaction : IDisposable
 
 public sealed class GameTransactionManager
 {
+    public const int DefaultMaxChangeLogEntries = 256;
+
     private readonly ConditionalWeakTable<IGameItem, string> objectIds = new();
+    private readonly ConditionalWeakTable<IGameItem, Dictionary<string, long>> propertyVersions = new();
     private long nextTransactionId;
     private long nextObjectId;
+    private long commitSequence;
+    private int activeTransactions;
 
-    public GameTransactionLog ChangeLog { get; } = new();
+    public GameTransactionManager(int maxChangeLogEntries = DefaultMaxChangeLogEntries)
+    {
+        ChangeLog = new GameTransactionLog(maxChangeLogEntries);
+    }
+
+    public GameTransactionLog ChangeLog { get; }
     public GameTransaction? Current { get; private set; }
+    public long LastTransactionId => nextTransactionId;
+    public bool HasActiveTransactions => activeTransactions > 0;
+    internal long CommitSequence => commitSequence;
 
-    public GameTransaction BeginTransaction() => new(this, parent: null, ++nextTransactionId);
+    public GameTransaction BeginTransaction() => new(this, parent: null, ++nextTransactionId, commitSequence);
 
-    internal GameTransaction CreateNested(GameTransaction parent) => new(this, parent, ++nextTransactionId);
+    internal GameTransaction CreateNested(GameTransaction parent) => new(this, parent, ++nextTransactionId, commitSequence);
+
+    internal void RegisterActive() => activeTransactions++;
+
+    internal void UnregisterActive() => activeTransactions--;
+
+    internal long GetPropertyVersion(IGameItem target, string key) =>
+        propertyVersions.TryGetValue(target, out var versions) && versions.TryGetValue(key, out var version)
+            ? version
+            : 0L;
+
+    internal void RecordCommittedVersions(Dictionary<IGameItem, Dictionary<string, object>> pending)
+    {
+        var version = ++commitSequence;
+        foreach (var (target, values) in pending)
+        {
+            var versions = propertyVersions.GetValue(target, _ => new Dictionary<string, long>(StringComparer.Ordinal));
+            foreach (var key in values.Keys)
+                versions[key] = version;
+        }
+    }
+
+    public int PruneChangeLog(long throughTransactionId) => ChangeLog.PruneThrough(throughTransactionId);
 
     public string GetObjectId(IGameItem item)
     {
@@ -264,5 +488,56 @@ public sealed class GameTransactionManager
                 transaction.Rollback();
             throw;
         }
+    }
+
+    internal TransactionState Capture(long afterTransactionId = 0)
+    {
+        if (HasActiveTransactions)
+            throw new InvalidOperationException("Cannot capture battle state while game transactions are active.");
+
+        var entries = ChangeLog.Entries
+            .Where(entry => entry.TransactionId > afterTransactionId)
+            .Select(entry => new TransactionChangeState(
+                entry.TransactionId,
+                entry.ObjectId,
+                entry.PropertyKey,
+                SerializedValue.FromObject(entry.NewValue)))
+            .ToArray();
+        return new TransactionState(nextTransactionId, commitSequence, entries);
+    }
+
+    internal void Restore(TransactionState state)
+    {
+        GameState.Require(state.LastTransactionId >= 0 && state.CommitSequence >= 0 && state.ChangeLog is not null,
+            "Invalid transaction state.");
+        GameState.Require(state.ChangeLog!.Length <= ChangeLog.MaxEntries,
+            "Transaction change log exceeds the configured limit.");
+
+        var restored = new List<GameTransactionChange>(state.ChangeLog.Length);
+        foreach (var entry in state.ChangeLog)
+        {
+            GameState.Require(entry is not null && entry.TransactionId > 0 && entry.TransactionId <= state.LastTransactionId &&
+                !string.IsNullOrWhiteSpace(entry.ObjectId) && !string.IsNullOrWhiteSpace(entry.PropertyKey) &&
+                entry.NewValue is not null,
+                "Invalid transaction change log entry.");
+            restored.Add(new GameTransactionChange(
+                entry!.TransactionId,
+                entry.ObjectId,
+                entry.PropertyKey,
+                entry.NewValue!.ToObject()));
+        }
+
+        nextTransactionId = state.LastTransactionId;
+        commitSequence = state.CommitSequence;
+        ChangeLog.Restore(restored);
+    }
+
+    internal static void ThrowNotificationErrors(List<Exception>? errors)
+    {
+        if (errors is null)
+            return;
+        if (errors.Count == 1)
+            ExceptionDispatchInfo.Capture(errors[0]).Throw();
+        throw new AggregateException(errors);
     }
 }

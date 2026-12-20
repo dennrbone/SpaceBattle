@@ -16,12 +16,12 @@ internal sealed class BattleMigration : BackgroundService
     private readonly MigrationTransport transport;
     private readonly BattleScheduler scheduler;
     private readonly BattleAgentSnapshots snapshots;
-    private readonly IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies;
+    private readonly IReadOnlyDictionary<string, CollisionStrategyRegistration>? strategies;
     private readonly IReadOnlyDictionary<int, string> players;
     private readonly ILogger<BattleMigration> logger;
 
     internal BattleMigration(MigrationOptions options, BattleScheduler scheduler, BattleAgentSnapshots snapshots,
-        IReadOnlyDictionary<int, string> players, IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies,
+        IReadOnlyDictionary<int, string> players, IReadOnlyDictionary<string, CollisionStrategyRegistration>? strategies,
         ILogger<BattleMigration> logger)
     {
         this.options = options;
@@ -99,10 +99,11 @@ internal sealed class BattleMigration : BackgroundService
                 var collisionRules = config.RuleConfigs?.GetValueOrDefault("Collisions.Ship");
                 var keys = collisionRules is null ? [config.ShipCollisionRuleKey] :
                     JsonSerializer.Deserialize<string?[]>(collisionRules) ?? [];
+                var matched = keys.OfType<string>().Distinct().Where(strategies.ContainsKey)
+                    .ToDictionary(key => key, key => strategies[key], StringComparer.Ordinal);
                 config = config with
                 {
-                    CollisionStrategies = keys.OfType<string>().Distinct().Where(strategies.ContainsKey)
-                        .ToDictionary(key => key, key => strategies[key], StringComparer.Ordinal)
+                    VersionedCollisionStrategies = matched.Count > 0 ? matched : null
                 };
             }
             var state = GameState.Create(id, request.Player1Id, request.Player2Id,
@@ -597,7 +598,7 @@ internal sealed class BattleMigration : BackgroundService
     private void Activate(Slot slot)
     {
         var state = slot.Journal!.Snapshot!;
-        slot.Game = scheduler.RestoreBattle(state, strategies, progress => PersistProgressAsync(slot, progress));
+        slot.Game = scheduler.RestoreBattle(state, null, progress => PersistProgressAsync(slot, progress), strategies);
         if (state.OpenRequest is { } open)
             snapshots.Enqueue(open);
         slot.Game.Resume();

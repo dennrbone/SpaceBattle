@@ -26,8 +26,13 @@ public sealed record GameState(int Version, int BattleId, int Player1Id, int Pla
         BattleScopeParent? scopeParent = null) =>
         Restore(strategies, scopeParent: scopeParent);
 
+    public void Validate(IReadOnlyDictionary<string, CollisionStrategyRegistration>? versionedStrategies,
+        BattleScopeParent? scopeParent = null) =>
+        Restore(null, scopeParent: scopeParent, versionedStrategies: versionedStrategies);
+
     internal Battle Restore(IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies,
-        Action<BattleScope>? configureScope = null, BattleScopeParent? scopeParent = null)
+        Action<BattleScope>? configureScope = null, BattleScopeParent? scopeParent = null,
+        IReadOnlyDictionary<string, CollisionStrategyRegistration>? versionedStrategies = null)
     {
         Require(Version == CurrentVersion, "Unsupported snapshot version.");
         Require(BattleId > 0 && Player1Id != Player2Id && PacketCapacity > 0, "Invalid battle identity or capacity.");
@@ -45,7 +50,7 @@ public sealed record GameState(int Version, int BattleId, int Player1Id, int Pla
         Require(CompletedStep >= 0 && CompletedStep <= Battle!.Step &&
             (EndReason == BattleEndReason.Faulted || CompletedStep == Battle.Step), "Invalid completed step.");
 
-        var restored = global::SpaceBattle.Core.Battle.Restore(Battle!, strategies, configureScope, scopeParent);
+        var restored = global::SpaceBattle.Core.Battle.Restore(Battle!, strategies, configureScope, scopeParent, versionedStrategies);
         Require(Cycle!.PublishedSteps is not null && Cycle.RepliedPlayers is not null &&
             Cycle.PublishedSteps.SequenceEqual(Cycle.PublishedSteps.Distinct().Order()) &&
             Cycle.PublishedSteps.All(value => value >= 0 && value <= restored.Step) &&
@@ -138,7 +143,9 @@ public sealed record OrderState(string Key, int PlayerId, int ObjectId, int Tank
 public sealed record BattleState(BattleConfig Config, string[] CollisionStrategyKeys, int Step, BattleStatus Status,
     int? WinnerPlayerId, int NextObjectId, int MeteoriteSpawnIndex, ShipState[] Ships, RocketState[] Rockets,
     MeteoriteState[] Meteorites, OrderState[] Orders, BattleEvent[] Events,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BattleScopeState? Scope = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BattleScopeState? Scope = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CommandQueueState? CommandQueue = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] TransactionState? Transactions = null);
 
 public sealed record ShipState(int Id, int PlayerId, Vector2D Position, double Direction, double Speed,
     double BaseDirection, int DirectionStep, int Fuel, int Rockets, bool IsTanker, bool IsActive, PendingRocket? PendingRocket);

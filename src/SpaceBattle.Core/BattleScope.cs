@@ -1,4 +1,6 @@
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 
 namespace SpaceBattle.Core;
@@ -12,6 +14,7 @@ public sealed class BattleScope
     private static readonly BattleScope shared = CreateShared();
     private readonly Dictionary<string, Factory> factories = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> localVersions = new(StringComparer.Ordinal);
+    private readonly ConditionalWeakTable<ICommand, CommandDescriptor> commandDescriptors = new();
     private readonly BattleScopeParent parent = BattleScopeParent.Default;
     private ImmutableDictionary<string, ScopeRegistration> observed = ImmutableDictionary<string, ScopeRegistration>.Empty;
     private ImmutableDictionary<string, ScopeRegistration> registrations = ImmutableDictionary<string, ScopeRegistration>.Empty;
@@ -20,6 +23,7 @@ public sealed class BattleScope
 
     private BattleScope()
     {
+        Transactions = new GameTransactionManager();
     }
 
     public static BattleScope? Current
@@ -28,7 +32,7 @@ public sealed class BattleScope
         internal set => current.Value = value;
     }
 
-    public GameTransactionManager Transactions { get; } = new();
+    public GameTransactionManager Transactions { get; }
 
     internal BattleScope(Battlefield field, int? movementFuelCost, string? movementJson = null)
         : this(new BattleConfig { MovementFuelCost = movementFuelCost, MovementJson = movementJson }, field)
@@ -38,6 +42,7 @@ public sealed class BattleScope
     internal BattleScope(BattleConfig config, Battlefield field, Action<BattleScope>? configure = null,
         BattleScopeParent? scopeParent = null, BattleScopeState? restored = null, bool restoring = false)
     {
+        Transactions = new GameTransactionManager(config.MaxTransactionLogEntries);
         parent = scopeParent ?? BattleScopeParent.Default;
         if (restoring)
         {
@@ -55,7 +60,6 @@ public sealed class BattleScope
         }
         if (config.RocketAmmoCost is int ammoCost)
             Register(nameof(RocketAmmoCost), (_, _) => new RocketAmmoCost(ammoCost));
-        Register("FuelTransferRequest", (_, _) => new FuelTransferRequest(0));
         Register("FuelTransferLimit", (_, _) => new FuelTransferLimit(config.MaxFuelTransfer));
         Register("RotationSettings", (_, _) => RotationSettings.FromStep(config.RotationStepRadians));
         Register("IMovingObject.Position.Set", (_, args) => new ActionCommand(() =>
@@ -97,10 +101,54 @@ public sealed class BattleScope
         Register("Refuel.config", (_, _) => refuelOperations);
     }
 
-    public T Resolve<T>(string key, params object?[] args) =>
-        (T)(IsRegistered(key, out var factory)
-            ? factory(this, args!)
-            : throw new KeyNotFoundException($"IoC key '{key}' is not registered."))!;
+    public T Resolve<T>(string key, params object?[] args)
+    {
+        if (!IsRegistered(key, out var factory))
+            throw new KeyNotFoundException($"IoC key '{key}' is not registered.");
+
+        var resolved = factory(this, args!);
+        if (resolved is ICommand command &&
+            key.StartsWith("Commands.", StringComparison.Ordinal) &&
+            key != "Commands.Macro" &&
+            !commandDescriptors.TryGetValue(command, out _))
+        {
+            AttachResolvedCommandDescriptor(command, key, args);
+        }
+
+        return (T)resolved!;
+    }
+
+    internal bool HasRegistration(string key) => IsRegistered(key, out _);
+
+    internal bool TryGetCommandDescriptor(ICommand command, [NotNullWhen(true)] out CommandDescriptor? descriptor) =>
+        commandDescriptors.TryGetValue(command, out descriptor);
+
+    internal void AttachCommandDescriptor(ICommand command, CommandDescriptor descriptor) =>
+        commandDescriptors.AddOrUpdate(command, descriptor);
+
+    internal void UpdateCommandId(ICommand command, Guid id)
+    {
+        if (commandDescriptors.TryGetValue(command, out var existing))
+            commandDescriptors.AddOrUpdate(command, existing with { Id = id });
+    }
+
+    private void AttachResolvedCommandDescriptor(ICommand command, string key, object?[] args)
+    {
+        var targets = new List<IGameItem>();
+        Dictionary<string, object>? parameters = null;
+        var paramIndex = 0;
+        foreach (var arg in args)
+        {
+            if (arg is IGameItem item)
+                targets.Add(BufferedGameItem.Unwrap(item));
+            else if (arg is FuelTransferRequest request)
+                (parameters ??= new Dictionary<string, object>(StringComparer.Ordinal))["transferAmount"] = request.Amount;
+            else if (arg is not null)
+                (parameters ??= new Dictionary<string, object>(StringComparer.Ordinal))[$"arg{paramIndex++}"] = arg;
+        }
+
+        commandDescriptors.AddOrUpdate(command, new CommandDescriptor(Guid.NewGuid(), key, targets.ToArray(), parameters));
+    }
 
     internal void RefreshRegistrations()
     {
@@ -206,27 +254,46 @@ public sealed class BattleScope
 
         GeneratedRegistrations.Register(scope);
 
+        scope.Register("Commands.Macro", (active, args) =>
+        {
+            MacroCommand macro = args[0] is IGameItem single
+                ? new MacroCommand(single, (Func<IGameItem, ICommand[]>)args[1], active.Transactions)
+                : new MacroCommand((IReadOnlyList<IGameItem>)args[0], (Func<IReadOnlyList<IGameItem>, ICommand[]>)args[1], active.Transactions);
+            active.AttachCommandDescriptor(macro, new CommandDescriptor(
+                Guid.NewGuid(), "Commands.Macro", macro.Targets, Children: macro.ChildCommands));
+            return macro;
+        });
+
         scope.Register("MacroCommand", (active, args) =>
         {
             var rule = (string)args[^1];
             var operations = active.Resolve<string[]>($"{rule}.config");
-            var items = new IGameItem[args.Length - 1];
-            for (var i = 0; i < items.Length; i++)
+            var itemCount = 0;
+            while (itemCount < args.Length - 1 && args[itemCount] is IGameItem)
+                itemCount++;
+            var items = new IGameItem[itemCount];
+            for (var i = 0; i < itemCount; i++)
                 items[i] = (IGameItem)args[i];
-            return new MacroCommand(items, buffered =>
+            var extraCount = args.Length - 1 - itemCount;
+            var macro = new MacroCommand(items, buffered =>
             {
-                var commandArgs = new object?[buffered.Count];
+                var commandArgs = new object?[buffered.Count + extraCount];
                 for (var i = 0; i < buffered.Count; i++)
                     commandArgs[i] = buffered[i];
+                for (var i = 0; i < extraCount; i++)
+                    commandArgs[buffered.Count + i] = args[itemCount + i];
                 return operations.Select(key => active.Resolve<ICommand>(key, commandArgs)).ToArray();
             }, active.Transactions);
+            active.AttachCommandDescriptor(macro, new CommandDescriptor(
+                Guid.NewGuid(), "Commands.Macro", macro.Targets, Children: macro.ChildCommands));
+            return macro;
         });
         scope.Register("Movement", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "Movement"));
         scope.Register("StraightMove", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "StraightMove"));
         scope.Register("RotateClockwise", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "RotateClockwise"));
         scope.Register("RotateCounterClockwise", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "RotateCounterClockwise"));
         scope.Register("Fire", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], "Fire"));
-        scope.Register("Refuel", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], args[1], "Refuel"));
+        scope.Register("Refuel", (active, args) => active.Resolve<ICommand>("MacroCommand", args[0], args[1], args[2], "Refuel"));
         return scope;
     }
 

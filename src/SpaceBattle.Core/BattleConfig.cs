@@ -20,6 +20,10 @@ public sealed record MeteoriteSpawn(
     Vector2D Position,
     double Direction);
 
+public sealed record CollisionStrategyRegistration(
+    string Version,
+    Func<IReadOnlyList<Ship>, ICommand> Factory);
+
 public sealed record BattleConfig
 {
     public int Width { get; init; } = 10;
@@ -41,5 +45,8 @@ public sealed record BattleConfig
     public IReadOnlyDictionary<string, string>? RuleConfigs { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? CollisionStrategies { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyDictionary<string, CollisionStrategyRegistration>? VersionedCollisionStrategies { get; init; }
+    public int MaxTransactionLogEntries { get; init; } = GameTransactionManager.DefaultMaxChangeLogEntries;
     public IReadOnlyList<ShipSpawn> InitialShips { get; init; } = [];
 }

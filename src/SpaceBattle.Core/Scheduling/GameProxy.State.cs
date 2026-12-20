@@ -17,6 +17,8 @@ public sealed partial class GameProxy
     private int committedEvents;
     private int committedBattleStep;
     private int committedRequestStep;
+    private long committedTransactionId;
+    private int committedPendingOrders;
     private bool committedFinish;
     private BattleScopeState? committedScope;
 
@@ -30,8 +32,10 @@ public sealed partial class GameProxy
         committedEvents = state.Battle.Events.Length;
         committedBattleStep = state.Battle.Step;
         committedRequestStep = state.Cycle.PublishedSteps.LastOrDefault(-1);
+        committedTransactionId = cycle.Battle.Transactions.LastTransactionId;
+        committedPendingOrders = cycle.Battle.PendingOrders;
         committedFinish = state.EndReason.HasValue && state.Mailbox.Length == 0 &&
-            state.Incoming.Length == 0 && state.Battle.Orders.Length == 0;
+            state.Incoming.Length == 0 && committedPendingOrders == 0;
         cycle!.Restore(state.Cycle);
         player1Login = state.Player1Login;
         player2Login = state.Player2Login;
@@ -129,6 +133,8 @@ public sealed partial class GameProxy
             committedEvents = state.Battle.Events.Length;
             committedBattleStep = state.Battle.Step;
             committedRequestStep = state.Cycle.PublishedSteps.LastOrDefault(-1);
+            committedTransactionId = state.Battle.Transactions!.LastTransactionId;
+            committedPendingOrders = state.Battle.CommandQueue!.Queue.Length;
             committedScope = state.Battle.Scope;
         }
     }
@@ -137,8 +143,11 @@ public sealed partial class GameProxy
     {
         var active = cycle!;
         var battle = active.Battle;
-        var frame = battle.Step == committedBattleStep && battle.Events.Count == committedEvents
-            ? null : battle.CaptureFrame(committedEvents);
+        var frame = battle.Step == committedBattleStep
+            && battle.Events.Count == committedEvents
+            && battle.Transactions.LastTransactionId == committedTransactionId
+            && battle.PendingOrders == committedPendingOrders
+            ? null : battle.CaptureFrame(committedEvents, committedTransactionId);
         var scope = battle.Scope.CaptureRegistrations();
         lock (gate)
         {
@@ -186,6 +195,8 @@ public sealed partial class GameProxy
         {
             committedEvents = progress.EventOffset + frame.Events.Length;
             committedBattleStep = frame.Step;
+            committedTransactionId = frame.Transactions!.LastTransactionId;
+            committedPendingOrders = frame.CommandQueue!.Queue.Length;
         }
         if (progress.OpenedRequest is { } opened)
             committedRequestStep = opened.Snapshot.Step;

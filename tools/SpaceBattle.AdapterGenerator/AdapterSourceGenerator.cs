@@ -10,6 +10,7 @@ public sealed class AdapterSourceGenerator : IIncrementalGenerator
 {
     private const string GenerateAdapterAttributeName = "SpaceBattle.Core.GenerateAdapterAttribute";
     private const string GenerateCommandAttributeName = "SpaceBattle.Core.GenerateCommandAttribute";
+    private const string CommandParameterAttributeName = "SpaceBattle.Core.CommandParameterAttribute";
     private const string CompatibleRuleAttributeName = "SpaceBattle.Core.CompatibleRuleAttribute";
     private const string ComputedAttributeName = "SpaceBattle.Core.ComputedAttribute";
     private const string DependencyAttributeName = "SpaceBattle.Core.DependencyAttribute";
@@ -124,7 +125,7 @@ public sealed class AdapterSourceGenerator : IIncrementalGenerator
     {
         var commandType = command.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
         var constructor = command.InstanceConstructors[0];
-        var itemIndex = 0;
+        var argIndex = 0;
         var arguments = new List<string>();
         var dependencies = new List<string>();
         foreach (var parameter in constructor.Parameters)
@@ -133,8 +134,13 @@ public sealed class AdapterSourceGenerator : IIncrementalGenerator
             {
                 var ns = parameter.Type.ContainingNamespace.ToDisplayString();
                 var stem = GetStem(parameter.Type.Name);
-                arguments.Add(SourceTemplates.RenderAdapterArgument(ns, stem, parameter.Type.Name, itemIndex++));
+                arguments.Add(SourceTemplates.RenderAdapterArgument(ns, stem, parameter.Type.Name, argIndex++));
                 dependencies.Add($"\"{parameter.Type.Name}.AdapterFactory\"");
+            }
+            else if (HasAttribute(parameter, CommandParameterAttributeName))
+            {
+                var type = parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+                arguments.Add(SourceTemplates.RenderParameterArgument(type, argIndex++));
             }
             else
             {
