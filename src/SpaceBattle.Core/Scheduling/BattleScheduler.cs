@@ -4,10 +4,14 @@ namespace SpaceBattle.Core;
 
 public sealed class BattleScheduler : IDisposable
 {
+    public static readonly TimeSpan DefaultReplyTimeout = TimeSpan.FromSeconds(60);
+    public static readonly TimeSpan DefaultClosedBattleRetention = TimeSpan.FromMinutes(10);
+    public const int DefaultMaxClosedBattles = 1024;
+
     private readonly object lifecycle = new();
     private readonly SemaphoreSlim retirement = new(1, 1);
     private readonly ConcurrentDictionary<int, GameProxy> games = new();
-    private readonly ConcurrentDictionary<int, BattleReceipts> closed = new();
+    private readonly ClosedBattleHistory closed;
     private readonly BattleDispatchThread router;
     private readonly SortedDictionary<int, Worker> workers = new();
     private readonly BattleScheduleServices services;
@@ -16,13 +20,16 @@ public sealed class BattleScheduler : IDisposable
     private bool disposed;
 
     public BattleScheduler(int workerCount, IBattleSnapshotSink snapshots, int pendingPacketCapacity = 2,
-        BattleScopeParent? scopeParent = null)
-        : this(workerCount, snapshots, Timeout.InfiniteTimeSpan, TimeProvider.System, pendingPacketCapacity, scopeParent)
+        BattleScopeParent? scopeParent = null, TimeProvider? timeProvider = null,
+        TimeSpan? closedBattleRetention = null, int maxClosedBattles = DefaultMaxClosedBattles)
+        : this(workerCount, snapshots, DefaultReplyTimeout, timeProvider ?? TimeProvider.System,
+            pendingPacketCapacity, scopeParent, closedBattleRetention, maxClosedBattles)
     {
     }
 
     public BattleScheduler(int workerCount, IBattleSnapshotSink snapshots, TimeSpan replyTimeout,
-        TimeProvider timeProvider, int pendingPacketCapacity = 2, BattleScopeParent? scopeParent = null)
+        TimeProvider timeProvider, int pendingPacketCapacity = 2, BattleScopeParent? scopeParent = null,
+        TimeSpan? closedBattleRetention = null, int maxClosedBattles = DefaultMaxClosedBattles)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(workerCount);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pendingPacketCapacity);
@@ -33,8 +40,13 @@ public sealed class BattleScheduler : IDisposable
             ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(replyTimeout, TimeSpan.Zero);
             ArgumentOutOfRangeException.ThrowIfGreaterThan(replyTimeout, TimeSpan.FromMilliseconds(uint.MaxValue - 1));
         }
+        var retention = closedBattleRetention ?? DefaultClosedBattleRetention;
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(retention, TimeSpan.Zero, nameof(closedBattleRetention));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxClosedBattles);
+
         this.pendingPacketCapacity = pendingPacketCapacity;
         ScopeParent = scopeParent ?? BattleScopeParent.Default;
+        closed = new ClosedBattleHistory(timeProvider, retention, maxClosedBattles);
         Receiver = new Receiver(games, closed);
         router = new BattleDispatchThread("Battle router", game => game.Route());
         services = new BattleScheduleServices(router, snapshots, timeProvider, replyTimeout, MoveBattleAsync, RememberClosed);
@@ -43,7 +55,10 @@ public sealed class BattleScheduler : IDisposable
     }
 
     public Receiver Receiver { get; }
+    public int ClosedBattleCount => closed.Count;
     internal BattleScopeParent ScopeParent { get; }
+
+    public int PruneClosedBattles() => closed.Prune();
 
     /// <summary>Transfers exclusive use of a prepared battle to the scheduler.</summary>
     public GameProxy StartBattle(int battleId, int player1Id, int player2Id, Battle battle, int? workerIndex = null)
@@ -53,7 +68,7 @@ public sealed class BattleScheduler : IDisposable
         lock (lifecycle)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            if (games.ContainsKey(battleId) || closed.ContainsKey(battleId))
+            if (games.ContainsKey(battleId) || closed.Contains(battleId))
                 throw new InvalidOperationException("The battle ID is already registered.");
 
             Worker owner;
@@ -96,7 +111,7 @@ public sealed class BattleScheduler : IDisposable
         lock (lifecycle)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            if (games.ContainsKey(state.BattleId) || closed.ContainsKey(state.BattleId))
+            if (games.ContainsKey(state.BattleId) || closed.Contains(state.BattleId))
                 throw new InvalidOperationException("The battle ID is already registered.");
 
             var owner = SelectWorker(state.BattleId, workers.Values.Where(worker => !worker.Draining).ToArray());
@@ -110,7 +125,7 @@ public sealed class BattleScheduler : IDisposable
     {
         game.Detach();
         games.TryRemove(new KeyValuePair<int, GameProxy>(battleId, game));
-        closed.TryRemove(battleId, out _);
+        closed.Remove(battleId);
     }
 
     public int AddWorker()
@@ -207,7 +222,7 @@ public sealed class BattleScheduler : IDisposable
 
     private void RememberClosed(int battleId, BattleReceipts receipts)
     {
-        closed.TryAdd(battleId, receipts);
+        closed.Add(battleId, receipts);
         games.TryRemove(battleId, out _);
     }
 

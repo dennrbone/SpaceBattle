@@ -78,25 +78,33 @@ public static class BattleAgentEndpoint
             return;
         }
 
-        using var socket = await context.WebSockets.AcceptWebSocketAsync();
-        var connection = snapshots.Attach(battleId, playerId);
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, stopping);
+        if (snapshots.TryAttach(battleId, playerId) is not { } connection)
+        {
+            context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+            return;
+        }
+
         try
         {
-            moved ??= reconnect?.Invoke(battleId, playerId);
-            if (moved is not null)
-                connection.EnqueueMove(new MovedMessage(battleId, moved));
-            else if (receiver.GetOpenRequest(battleId, playerId) is { } open)
-                connection.EnqueueSnapshot(open);
-            await ExchangeAsync(socket, connection, receiver, playerId, battleId, finished, lifetime);
-        }
-        catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
-        {
-            socket.Abort();
-        }
-        catch (WebSocketException)
-        {
-            socket.Abort();
+            using var socket = await context.WebSockets.AcceptWebSocketAsync();
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, stopping);
+            try
+            {
+                moved ??= reconnect?.Invoke(battleId, playerId);
+                if (moved is not null)
+                    connection.EnqueueMove(new MovedMessage(battleId, moved));
+                else if (receiver.GetOpenRequest(battleId, playerId) is { } open)
+                    connection.EnqueueSnapshot(open);
+                await ExchangeAsync(socket, connection, receiver, playerId, battleId, finished, lifetime);
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+            {
+                socket.Abort();
+            }
+            catch (WebSocketException)
+            {
+                socket.Abort();
+            }
         }
         finally
         {

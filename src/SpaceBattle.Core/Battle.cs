@@ -127,6 +127,13 @@ public sealed partial class Battle
 
     public bool ExecuteNextCommand()
     {
+        var executed = false;
+        new InSeparateScopeCommand(scope, new ActionCommand(() => executed = ExecuteNextCommandCore())).Execute();
+        return executed;
+    }
+
+    private bool ExecuteNextCommandCore()
+    {
         if (!commandQueue.TryDequeue(out var command))
             return false;
 
@@ -141,6 +148,13 @@ public sealed partial class Battle
     }
 
     public OrderOutcome? ProcessNextCommand()
+    {
+        OrderOutcome? result = null;
+        new InSeparateScopeCommand(scope, new ActionCommand(() => result = ProcessNextCommandCore())).Execute();
+        return result;
+    }
+
+    private OrderOutcome? ProcessNextCommandCore()
     {
         if (!commandQueue.TryPeek(out var head))
             return null;
@@ -268,6 +282,13 @@ public sealed partial class Battle
     }
 
     public BattleStepResult AdvanceStep()
+    {
+        BattleStepResult result = default;
+        new InSeparateScopeCommand(scope, new ActionCommand(() => result = AdvanceStepCore())).Execute();
+        return result;
+    }
+
+    private BattleStepResult AdvanceStepCore()
     {
         if (Status != BattleStatus.InProgress)
             return new BattleStepResult(step, Status, WinnerPlayerId);

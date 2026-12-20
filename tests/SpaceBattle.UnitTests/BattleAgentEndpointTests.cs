@@ -427,7 +427,7 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
     [Fact]
     public async Task ConcurrentAttachmentsRetireBothSupersededConnections()
     {
-        var original = snapshots.Attach(BattleId, alice.PlayerId);
+        var original = snapshots.TryAttach(BattleId, alice.PlayerId)!;
         var first = new TaskCompletionSource<AgentConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
         var second = new TaskCompletionSource<AgentConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (original.AdmissionGate)
@@ -450,7 +450,7 @@ public sealed partial class BattleAgentEndpointTests : IAsyncLifetime
 
         void QueueAttachment(TaskCompletionSource<AgentConnection> result)
         {
-            var thread = new Thread(() => result.SetResult(snapshots.Attach(BattleId, alice.PlayerId)))
+            var thread = new Thread(() => result.SetResult(snapshots.TryAttach(BattleId, alice.PlayerId)!))
             {
                 IsBackground = true
             };

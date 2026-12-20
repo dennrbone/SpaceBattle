@@ -1,15 +1,22 @@
-using System.Collections.Concurrent;
-
 namespace SpaceBattle.Core;
 
 public sealed partial class SpaceBattleServer
 {
+    public static readonly TimeSpan DefaultSessionLifetime = TimeSpan.FromHours(1);
+    public const int DefaultMaxSessionsPerPlayer = 32;
+
     private readonly IProgramRuntime runtime;
     private readonly IRatingCalculator ratingCalculator;
     private readonly IRatingGapPolicy ratingGapPolicy;
+    private readonly TimeProvider timeProvider;
+    private readonly TimeSpan sessionLifetime;
+    private readonly int maxSessionsPerPlayer;
+    private readonly object sessionGate = new();
     private readonly Dictionary<int, PlayerRecord> players = new();
     private readonly Dictionary<string, int> playerIdsByLogin = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<Guid, AuthSession> sessions = new();
+    private readonly Dictionary<Guid, SessionEntry> sessions = new();
+    private readonly Dictionary<int, LinkedList<SessionEntry>> sessionsByPlayer = new();
+    private readonly LinkedList<SessionEntry> sessionsByExpiration = new();
     private readonly Dictionary<int, ProgramVersion> programVersions = new();
     private readonly Dictionary<string, RuleSet> ruleSets = new(StringComparer.Ordinal);
     private readonly Dictionary<int, HashSet<string>> selectedRules = new();
@@ -28,11 +35,29 @@ public sealed partial class SpaceBattleServer
     public SpaceBattleServer(
         IProgramRuntime? runtime = null,
         IRatingCalculator? ratingCalculator = null,
-        IRatingGapPolicy? ratingGapPolicy = null)
+        IRatingGapPolicy? ratingGapPolicy = null,
+        TimeProvider? timeProvider = null,
+        TimeSpan? sessionLifetime = null,
+        int maxSessionsPerPlayer = DefaultMaxSessionsPerPlayer)
     {
+        var lifetime = sessionLifetime ?? DefaultSessionLifetime;
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(lifetime, TimeSpan.Zero, nameof(sessionLifetime));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxSessionsPerPlayer);
         this.runtime = runtime ?? new CSharpProgramRuntime();
         this.ratingCalculator = ratingCalculator ?? new EloRatingCalculator();
         this.ratingGapPolicy = ratingGapPolicy ?? new RatioRatingGapPolicy();
+        this.timeProvider = timeProvider ?? TimeProvider.System;
+        this.sessionLifetime = lifetime;
+        this.maxSessionsPerPlayer = maxSessionsPerPlayer;
+    }
+
+    public int ActiveSessionCount
+    {
+        get
+        {
+            lock (sessionGate)
+                return sessions.Count;
+        }
     }
 
     public void RegisterRuleSet(RuleSet ruleSet)
@@ -71,9 +96,71 @@ public sealed partial class SpaceBattleServer
         if (!playerIdsByLogin.TryGetValue(login, out var playerId) || players[playerId].Password != password)
             throw new UnauthorizedAccessException("Invalid login or password.");
 
-        var session = new AuthSession(Guid.NewGuid(), playerId, players[playerId].Login);
-        sessions[session.Token] = session;
-        return session;
+        var playerLogin = players[playerId].Login;
+        lock (sessionGate)
+        {
+            var now = timeProvider.GetUtcNow();
+            PruneExpiredSessionsLocked(now);
+            if (sessionsByPlayer.TryGetValue(playerId, out var existing))
+            {
+                while (existing.Count >= maxSessionsPerPlayer)
+                    RemoveSessionLocked(existing.First!.Value);
+            }
+
+            if (!sessionsByPlayer.TryGetValue(playerId, out var playerSessions))
+            {
+                playerSessions = new();
+                sessionsByPlayer.Add(playerId, playerSessions);
+            }
+
+            var expiresAt = now + sessionLifetime;
+            var session = new AuthSession(Guid.NewGuid(), playerId, playerLogin, expiresAt);
+            var entry = new SessionEntry(session, expiresAt);
+            entry.GlobalNode = sessionsByExpiration.AddLast(entry);
+            entry.PlayerNode = playerSessions.AddLast(entry);
+            sessions.Add(session.Token, entry);
+            return session;
+        }
+    }
+
+    public AuthSession? FindSession(Guid token)
+    {
+        lock (sessionGate)
+        {
+            PruneExpiredSessionsLocked(timeProvider.GetUtcNow());
+            return sessions.TryGetValue(token, out var entry) ? entry.Session : null;
+        }
+    }
+
+    public bool RevokeSession(Guid token)
+    {
+        lock (sessionGate)
+        {
+            PruneExpiredSessionsLocked(timeProvider.GetUtcNow());
+            if (!sessions.TryGetValue(token, out var entry))
+                return false;
+            RemoveSessionLocked(entry);
+            return true;
+        }
+    }
+
+    public bool RevokeSession(AuthSession session)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        lock (sessionGate)
+        {
+            PruneExpiredSessionsLocked(timeProvider.GetUtcNow());
+            if (!sessions.TryGetValue(session.Token, out var entry) || entry.Session.PlayerId != session.PlayerId)
+                return false;
+            RemoveSessionLocked(entry);
+            return true;
+        }
+    }
+
+    public int PruneExpiredSessions()
+    {
+        lock (sessionGate)
+            return PruneExpiredSessionsLocked(timeProvider.GetUtcNow());
     }
 
     public PlayerAccount GetPlayer(int playerId) => players[playerId].ToAccount();
@@ -407,10 +494,32 @@ public sealed partial class SpaceBattleServer
 
     private int RequirePlayerId(AuthSession session)
     {
-        if (!sessions.TryGetValue(session.Token, out var stored) || stored.PlayerId != session.PlayerId)
+        if (FindSession(session.Token) is not { } stored || stored.PlayerId != session.PlayerId)
             throw new UnauthorizedAccessException("Session is not authenticated.");
 
         return stored.PlayerId;
+    }
+
+    private int PruneExpiredSessionsLocked(DateTimeOffset now)
+    {
+        var removed = 0;
+        while (sessionsByExpiration.First is { } oldest && oldest.Value.ExpiresAt <= now)
+        {
+            RemoveSessionLocked(oldest.Value);
+            removed++;
+        }
+        return removed;
+    }
+
+    private void RemoveSessionLocked(SessionEntry entry)
+    {
+        sessions.Remove(entry.Session.Token);
+        sessionsByExpiration.Remove(entry.GlobalNode!);
+        var playerId = entry.Session.PlayerId;
+        var playerSessions = sessionsByPlayer[playerId];
+        playerSessions.Remove(entry.PlayerNode!);
+        if (playerSessions.Count == 0)
+            sessionsByPlayer.Remove(playerId);
     }
 
     private IReadOnlyList<string> ValidateProgram(string language, string sourceCode)
@@ -534,6 +643,14 @@ public sealed partial class SpaceBattleServer
         var update = new BattleUpdate(host.BattleId, battle.GetSnapshot(), newEvents);
         foreach (var observer in host.Observers.ToArray())
             observer.OnUpdate(update);
+    }
+
+    private sealed class SessionEntry(AuthSession session, DateTimeOffset expiresAt)
+    {
+        public AuthSession Session { get; } = session;
+        public DateTimeOffset ExpiresAt { get; } = expiresAt;
+        public LinkedListNode<SessionEntry>? GlobalNode { get; set; }
+        public LinkedListNode<SessionEntry>? PlayerNode { get; set; }
     }
 
     private sealed class PlayerRecord(int playerId, string login, string password, int rating)
