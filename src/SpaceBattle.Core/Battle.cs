@@ -64,7 +64,7 @@ public sealed partial class Battle
     internal BattleConfig Config => config;
     internal Ship? FindShip(int id) => ships.GetValueOrDefault(id);
 
-    public bool Accepts(BattleOrder order) => order.Kind is not null &&
+    public bool Accepts(BattleOrder order) =>
         scope.Orders.TryGetValue(order.Kind, out var definition) && definition.Accepts(order);
 
     internal void ClaimForScheduling(bool restoring = false)

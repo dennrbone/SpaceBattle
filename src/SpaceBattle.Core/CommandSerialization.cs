@@ -285,8 +285,12 @@ internal static class CommandGraphSerializer
                 args.Add(item);
             if (parameters is not null)
             {
-                foreach (var (_, value) in parameters.OrderBy(entry => entry.Key, StringComparer.Ordinal))
-                    args.Add(value);
+                // Untyped legacy factories received named values in ordinal key order.
+                var names = Enumerable.Range(0, parameters.Count).Select(ParameterCodec.PositionalName);
+                if (!names.All(parameters.ContainsKey))
+                    names = parameters.Keys.Order(StringComparer.Ordinal);
+                foreach (var name in names)
+                    args.Add(parameters[name]);
             }
             leaf = scope.Resolve<ICommand>(node.FactoryKey, args.ToArray());
         }
@@ -300,6 +304,7 @@ internal static class CommandGraphSerializer
         Dictionary<Guid, Dictionary<string, object>?> parameters)
     {
         // A queued macro can predate the current JSON. Check its own composition against the contract.
+        GameState.Require(arguments.Length == rule.Arguments.Length, $"Invalid argument count for '{rule.Key}'.");
         var operations = new List<SerializedCommand>();
         CollectOperations(bound);
         var scope = battle.Scope;
@@ -318,10 +323,13 @@ internal static class CommandGraphSerializer
             var expected = arguments.Take(signature!.Arguments.Length);
             GameState.Require(operation.ObjectIds.SequenceEqual(expected.OfType<IGameItem>().Select(battle.Transactions.GetObjectId)),
                 $"Arguments of '{operation.FactoryKey}' do not match the order for '{rule.Key}'.");
-            var position = 0;
-            foreach (var argument in expected.Where(arg => arg is not IGameItem))
+            var used = new HashSet<string>(StringComparer.Ordinal);
+            for (var i = 0; i < signature.Arguments.Length; i++)
             {
-                var (name, value) = ParameterCodec.Write(scope.Codecs, argument, position++);
+                var type = signature.Arguments[i];
+                if (type == typeof(IGameItem))
+                    continue;
+                var (name, value) = ParameterCodec.Write(scope.Codecs, type, arguments[i], used);
                 GameState.Require(Equals(parameters[operation.Id]?.GetValueOrDefault(name), value),
                     $"Parameter '{name}' does not match the order for '{rule.Key}'.");
             }

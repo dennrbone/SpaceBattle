@@ -9,7 +9,7 @@ public enum BattleOrderKind
     Refuel
 }
 
-public readonly record struct BattleOrder(int PlayerId, int ShipId, string Kind,
+public readonly record struct BattleOrder(int PlayerId, int ShipId, OrderIdentifier Kind,
     int TankerShipId = 0, int TransferAmount = 0, string? Parameters = null)
 {
     public static BattleOrder FromAgent(int playerId, AgentOrder order) =>

@@ -101,24 +101,9 @@ internal sealed class BattleReceipts(int player1Id, int player2Id)
         if (!accepted.TryGetValue((playerId, messageId), out var reply))
             return null;
 
-        return reply.ReplyToStep == replyToStep && SameOrders(reply.Orders, orders)
+        return reply.ReplyToStep == replyToStep && reply.Orders.SequenceEqual(orders)
             ? ReplyReceipt.Accepted
             : ReplyReceipt.MessageIdConflict;
-    }
-
-    // Enum-based clients historically sent the same identifier with different casing.
-    private static bool SameOrders(BattleOrder[] saved, IReadOnlyList<BattleOrder> received)
-    {
-        if (saved.Length != received.Count)
-            return false;
-        for (var i = 0; i < saved.Length; i++)
-        {
-            var current = received[i];
-            if (!string.Equals(saved[i].Kind, current.Kind, StringComparison.OrdinalIgnoreCase) ||
-                saved[i] != current with { Kind = saved[i].Kind })
-                return false;
-        }
-        return true;
     }
 
     public PacketState[] Capture() => inOrder.Select(packet => packet.Capture()).ToArray();
