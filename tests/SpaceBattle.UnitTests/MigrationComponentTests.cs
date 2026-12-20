@@ -85,6 +85,128 @@ public sealed class MigrationComponentTests
     }
 
     [Fact]
+    public async Task RestartCompletesReleasedTransferAndQueuedMacroUsesRestoredProperties()
+    {
+        var battle = GameItemSerializationTests.PreparedBattle();
+        battle.Submit(new BattleOrder(1, 10, "Stamp"));
+        var recovered = await RestartQueuedTransfer(battle, () => GameItemSerializationTests.Extensions());
+        AssertStamp(recovered, 101);
+        Assert.Empty(recovered.Battle.CommandQueue!.Queue);
+    }
+
+    [Theory]
+    [InlineData("1", true)]
+    [InlineData(null, false)]
+    [InlineData("2", false)]
+    public async Task OnlyCompatibleCodecCanTakeOwnershipAndOwnerKeepsOpenGeneration(string? version, bool moved)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var path = await SaveStampedBattle();
+        await using var target = await Node.StartAsync(nodeId: 1, scopeParent: GameItemSerializationTests.Extensions(version));
+        await using var source = await Node.StartAsync(target.Client.BaseAddress!.AbsoluteUri, directory: path,
+            scopeParent: GameItemSerializationTests.Extensions());
+        var initial = await WaitAtTenAsync(source.Service);
+        AssertStamp(initial, 100);
+        var stamp = new BattleOrder(1, 10, "Stamp");
+        var message = Guid.NewGuid();
+        Assert.Equal(ReplyReceipt.Accepted, (await source.Service.ReceiveAsync(1, 1, 0, message, [stamp])).Receipt);
+        var transfer = new MoveBattleRequest(1, Guid.NewGuid());
+        var phase = moved ? TransferPhase.Committed : TransferPhase.Aborted;
+        Assert.Equal(phase, (await source.Service.MoveAsync(1, transfer)).Phase);
+        Assert.Equal(phase, (await source.Service.MoveAsync(1, transfer)).Phase);
+        Assert.Equal(moved, target.Scheduler.Receiver.IsParticipant(1, 1));
+        Assert.Equal(!moved, source.Scheduler.Receiver.IsParticipant(1, 1));
+        var owner = moved ? target : source;
+        var saved = await owner.Service.CheckpointAsync(1);
+        Assert.Equal(0, saved.OpenRequest!.Snapshot.Step);
+        Assert.Equal(0, saved.Cycle.RemainingTicks);
+        Assert.Equal(message, Assert.Single(saved.Accepted).MessageId);
+        Assert.Equal(ReplyReceipt.Accepted, (await owner.Service.ReceiveAsync(1, 1, 0, message, [stamp])).Receipt);
+        Assert.Equal(ReplyReceipt.Accepted, (await owner.Service.ReceiveAsync(1, 2, 0, Guid.NewGuid(), [])).Receipt);
+        await WaitForRequestAsync(owner, 10, timeout.Token);
+        var next = await owner.Service.CheckpointAsync(1);
+        AssertStamp(next, 101);
+        Assert.Equal(2, next.Accepted.Length);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RestartReplaysPropertyChangesFromDurableProgressWithoutAnotherCheckpoint(bool failEncoding)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var path = await SaveStampedBattle();
+        var recovery = Directory.CreateTempSubdirectory().FullName;
+        var message = Guid.NewGuid();
+        var stamp = new BattleOrder(1, 10, "Stamp");
+        var encodingFailed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var parent = GameItemSerializationTests.Extensions(encode: marker =>
+        {
+            if (failEncoding && marker.Number == 101)
+            {
+                encodingFailed.TrySetResult();
+                throw new InvalidOperationException("Codec unavailable");
+            }
+            return marker.Number;
+        });
+        await using (var original = await Node.StartAsync(directory: path, scopeParent: parent))
+        {
+            await WaitAtTenAsync(original.Service);
+            var checkpoint = Path.Combine(path, "1.json");
+            var before = File.ReadAllBytes(checkpoint);
+            Assert.Equal(ReplyReceipt.Accepted, (await original.Service.ReceiveAsync(1, 1, 0, message, [stamp])).Receipt);
+            Assert.Equal(ReplyReceipt.Accepted, (await original.Service.ReceiveAsync(1, 2, 0, Guid.NewGuid(), [])).Receipt);
+            if (failEncoding)
+            {
+                await encodingFailed.Task.WaitAsync(timeout.Token);
+                var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+                    original.Service.CheckpointAsync(1).WaitAsync(timeout.Token));
+                Assert.Contains("Marker", error.Message);
+                Assert.Null(original.Scheduler.Receiver.GetOpenRequest(1, 1));
+            }
+            else
+                await WaitForRequestAsync(original, 10, timeout.Token);
+            // Copy only durable records, before graceful shutdown can change the journal.
+            Assert.Equal(before, File.ReadAllBytes(checkpoint));
+            File.Copy(checkpoint, Path.Combine(recovery, "1.json"));
+            var progress = Directory.CreateDirectory(Path.Combine(recovery, "1.progress"));
+            foreach (var record in Directory.GetFiles(Path.Combine(path, "1.progress"), "*.json"))
+                File.Copy(record, Path.Combine(progress.FullName, Path.GetFileName(record)));
+        }
+        await using var restarted = await Node.StartAsync(directory: recovery, scopeParent: GameItemSerializationTests.Extensions());
+        await WaitForRequestAsync(restarted, 10, timeout.Token);
+        Assert.Equal(ReplyReceipt.Accepted, (await restarted.Service.ReceiveAsync(1, 1, 0, message, [stamp])).Receipt);
+        var saved = await restarted.Service.CheckpointAsync(1);
+        AssertStamp(saved, 101);
+        Assert.Equal(10, saved.OpenRequest!.Snapshot.Step);
+        Assert.Equal(2, saved.Accepted.Length);
+    }
+
+    private static async Task<string> SaveStampedBattle()
+    {
+        var path = Directory.CreateTempSubdirectory().FullName;
+        var state = GameState.Create(1, 1, 2, GameItemSerializationTests.PreparedBattle(), 2) with
+        {
+            Player1Login = "alice", Player2Login = "bob"
+        };
+        using var store = new BattleStore(path, 0);
+        await store.WriteAsync(BattleJournal.Empty(1) with { Ownership = LocalOwnership.Owned, Snapshot = state });
+        return path;
+    }
+
+    private static void AssertStamp(GameState state, int expected)
+    {
+        var battle = state.RestoreBattle(GameItemSerializationTests.Extensions());
+        var item = battle.GetGameItem("Ship:10");
+        Assert.Equal(expected, item.GetValue("Shield"));
+        Assert.Equal(50, item.GetValue("Armor"));
+        var marker = new GameItemSerializationTests.Marker(expected);
+        Assert.Equal(marker, item.GetValue("Marker"));
+        Assert.Equal(marker, battle.Transactions.ChangeLog.Entries.Last(e => e.PropertyKey == "Marker").NewValue);
+        Assert.DoesNotContain("LocalService", JsonSerializer.Serialize(state, GameState.Json));
+    }
+
+    [Fact]
     public async Task RestartFinishesAnInterruptedTransferWithAQueuedExtendedOrder()
     {
         var battle = new Battle(OcpOrderTests.Extensions(), OcpOrderTests.Settings);
