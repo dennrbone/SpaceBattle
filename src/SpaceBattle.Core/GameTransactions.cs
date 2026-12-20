@@ -455,9 +455,6 @@ public sealed class GameTransactionManager
         return Current is not null ? Current.GetValue(target, key) : target.GetValue(key);
     }
 
-    internal IGameItem WrapIfActive(IGameItem item) =>
-        Current is { } active ? active.Enlist(item) : item;
-
     public void Execute(Action<GameTransaction> action)
     {
         ArgumentNullException.ThrowIfNull(action);

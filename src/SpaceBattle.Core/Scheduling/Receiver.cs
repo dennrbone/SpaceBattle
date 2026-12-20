@@ -119,6 +119,7 @@ internal sealed class ClosedBattleHistory(TimeProvider clock, TimeSpan retention
     private readonly object gate = new();
     private readonly Dictionary<int, Entry> entries = new();
     private readonly LinkedList<int> order = new();
+    private readonly HashSet<int> retired = [];
 
     public int Count
     {
@@ -134,6 +135,7 @@ internal sealed class ClosedBattleHistory(TimeProvider clock, TimeSpan retention
         lock (gate)
         {
             PruneLocked();
+            retired.Add(battleId);
             var node = order.AddLast(battleId);
             entries.Add(battleId, new Entry(receipts, clock.GetTimestamp(), node));
             while (entries.Count > maxEntries)
@@ -143,6 +145,12 @@ internal sealed class ClosedBattleHistory(TimeProvider clock, TimeSpan retention
                 entries.Remove(oldest.Value);
             }
         }
+    }
+
+    public bool IsRetired(int battleId)
+    {
+        lock (gate)
+            return retired.Contains(battleId);
     }
 
     public bool Contains(int battleId)

@@ -9,7 +9,7 @@ public sealed partial class Battle
         var rules = config.RuleConfigs is null
             ? new Dictionary<string, string>(StringComparer.Ordinal)
             : new Dictionary<string, string>(config.RuleConfigs, StringComparer.Ordinal);
-        foreach (var rule in new[] { "Movement", "StraightMove", "RotateClockwise", "RotateCounterClockwise", "Fire", "Collisions.Ship" })
+        foreach (var rule in new[] { "Movement", "StraightMove", "RotateClockwise", "RotateCounterClockwise", "Fire", "Refuel", "Collisions.Ship" })
             rules[rule] = JsonSerializer.Serialize(scope.Resolve<string[]>($"{rule}.config"));
 
         var collisionKeys = (config.VersionedCollisionStrategies?.Keys ?? config.CollisionStrategies?.Keys)?
