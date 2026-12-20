@@ -13,6 +13,8 @@ public sealed class BattleScope
     private readonly Dictionary<OrderIdentifier, OrderDefinition> orders = [];
     private readonly Dictionary<string, CommandSignature> signatures = new(StringComparer.Ordinal);
     private readonly Dictionary<Type, ParameterCodec> codecs = [];
+    private ILookup<(string Id, string Version), ParameterCodec> propertyCodecs = null!;
+    private readonly HashSet<string> transientProperties = new(StringComparer.Ordinal);
     internal IReadOnlyDictionary<string, RuleDefinition> Rules => Shared.rules;
     internal IReadOnlyDictionary<OrderIdentifier, OrderDefinition> Orders => Shared.orders;
     internal IReadOnlyDictionary<Type, ParameterCodec> Codecs => Shared.codecs;
@@ -229,14 +231,43 @@ public sealed class BattleScope
         signatures.Add(key, signature);
     }
 
-    public void RegisterParameter<T>(string name, Func<T, object> encode, Func<object, T> decode) where T : notnull
+    public void RegisterParameter<T>(string name, Func<T, object> encode, Func<object, T> decode) where T : notnull =>
+        RegisterParameter(name, encode, decode, "1");
+
+    public void RegisterParameter<T>(string name, Func<T, object> encode, Func<object, T> decode,
+        string version = "1", string? propertyTypeId = null) where T : notnull
     {
         CheckSharedSetup();
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentNullException.ThrowIfNull(encode);
         ArgumentNullException.ThrowIfNull(decode);
-        codecs.Add(typeof(T), new(name, value => encode((T)value), value => decode(value)));
+        ArgumentException.ThrowIfNullOrWhiteSpace(version);
+        propertyTypeId ??= name;
+        ArgumentException.ThrowIfNullOrWhiteSpace(propertyTypeId);
+        codecs.Add(typeof(T), new(typeof(T), name, propertyTypeId, version, value => encode((T)value), value => decode(value)));
     }
+
+    internal ParameterCodec RequirePropertyCodec(string id, string version)
+    {
+        // Command signatures disambiguate repeated names. Untyped properties need a unique wire ID.
+        var matches = Shared.propertyCodecs[(id, version)];
+        GameState.Require(matches.Count() == 1, $"Missing or ambiguous property codec '{id}' version '{version}'.");
+        var codec = matches.Single();
+        GameState.Require(codec.CanPersistProperty, $"Runtime dependency '{id}' must be transient.");
+        return codec;
+    }
+
+    /// <summary>Exclude a process-local property from object snapshots and the persisted transaction log.</summary>
+    public void RegisterTransientProperty(string key)
+    {
+        CheckSharedSetup();
+        ArgumentException.ThrowIfNullOrWhiteSpace(key);
+        if (GameItemProperties.IsReserved(key))
+            throw new ArgumentException($"Cannot exclude standard property '{key}'.");
+        transientProperties.Add(key);
+    }
+
+    internal bool IsTransientProperty(string key) => Shared.transientProperties.Contains(key);
 
     public void RegisterRule(RuleDefinition rule)
     {
@@ -365,6 +396,7 @@ public sealed class BattleScope
                     throw new ArgumentException($"Operation '{key}' declares unknown rule '{rule}'.");
         foreach (var order in scope.orders.Values)
             order.ValidateRegistration(scope.rules);
+        scope.propertyCodecs = scope.codecs.Values.ToLookup(codec => (codec.PropertyTypeId, codec.Version));
         scope.frozen = true;
         return scope;
     }
