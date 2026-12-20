@@ -6,7 +6,7 @@ namespace SpaceBattle.Core;
 
 internal readonly record struct MovementFuelCost(int Amount);
 
-internal readonly record struct FuelTransferRequest(int Amount);
+public readonly record struct FuelTransferRequest(int Amount);
 
 internal readonly record struct FuelTransferLimit(int MaxAmount);
 
@@ -64,7 +64,7 @@ internal sealed class BurnFuel(IFuelTank target, MovementFuelCost cost) : IComma
 internal sealed class TransferFuel(
     IFuelTank receiver,
     IFuelTank tanker,
-    FuelTransferRequest request,
+    [CommandParameter] FuelTransferRequest request,
     FuelTransferLimit limit) : ICommand
 {
     public void Execute()

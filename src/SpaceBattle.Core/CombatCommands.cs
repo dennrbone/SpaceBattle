@@ -57,3 +57,15 @@ internal sealed class RefuelDisabledException()
 
 internal sealed class TankerUnavailableException()
     : OrderRejectedException(OrderResult.TankerUnavailable, "The requested tanker ship is unavailable.");
+
+internal sealed class BattleFinishedException()
+    : OrderRejectedException(OrderResult.BattleFinished, "The battle has already finished.");
+
+internal sealed class ShipNotFoundException()
+    : OrderRejectedException(OrderResult.ShipNotFound, "The requested ship was not found.");
+
+internal sealed class ShipNotOwnedByPlayerException()
+    : OrderRejectedException(OrderResult.ShipNotOwnedByPlayer, "The ship does not belong to the player.");
+
+internal sealed class ShipDisabledException()
+    : OrderRejectedException(OrderResult.ShipDisabled, "The ship is disabled.");

@@ -73,7 +73,7 @@ internal sealed class BattleCycle(Battle battle)
     {
         if (pendingOrders)
         {
-            while (Battle.ProcessNextCommand().HasValue)
+            while (Battle.ExecuteNextCommand())
             {
             }
         }

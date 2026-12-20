@@ -77,5 +77,7 @@ internal static class SourceTemplates
     internal static string RenderAdapterArgument(string ns, string stem, string name, int itemIndex) =>
         $"active.Resolve<global::{ns}.I{stem}AdapterFactory>(\"{name}.AdapterFactory\").Create((global::SpaceBattle.Core.IGameItem)args[{itemIndex}])";
 
+    internal static string RenderParameterArgument(string type, int argIndex) => $"({type})args[{argIndex}]";
+
     internal static string RenderDependencyArgument(string type, string name) => $"active.Resolve<{type}>(\"{name}\")";
 }

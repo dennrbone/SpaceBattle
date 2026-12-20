@@ -38,6 +38,9 @@ public sealed class MacroCommand : ICommand
         commands = createCommands(buffers);
     }
 
+    internal IGameItem[] Targets => buffers.Select(buffer => buffer.Target).ToArray();
+    internal ICommand[] ChildCommands => commands;
+
     public void Execute()
     {
         var (manager, parent) = ResolveTransactionContext();

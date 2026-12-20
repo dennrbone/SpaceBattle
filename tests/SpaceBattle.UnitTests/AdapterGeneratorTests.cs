@@ -283,6 +283,43 @@ public class AdapterGeneratorTests
     }
 
     [Fact]
+    public void GeneratesPerCommandParameterArgumentsWithoutSharedScopeDependency()
+    {
+        const string source = """
+            using SpaceBattle.Core;
+
+            namespace SpaceBattle.GeneratorSample;
+
+            [GenerateCommand]
+            internal sealed class AddFuel(IFuelTank target, [CommandParameter] FuelTransferRequest request) : ICommand
+            {
+                public void Execute() => target.Fuel += request.Amount;
+            }
+            """;
+
+        var (driverResult, outputCompilation) = RunGenerator(source);
+        Assert.Empty(driverResult.Diagnostics);
+
+        WithLoadedAssembly(outputCompilation, assembly =>
+        {
+            var register = assembly.GetType("SpaceBattle.UnitTests.GeneratedRegistrations", throwOnError: true)!
+                .GetMethod("Register", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var scope = new BattleScope(new Battlefield(5, 5), null);
+            register.Invoke(null, [scope]);
+
+            var item = new GameItem();
+            item.SetValue("Fuel", 1);
+            var first = scope.Resolve<ICommand>("Commands.AddFuel", item, new FuelTransferRequest(2));
+            var second = scope.Resolve<ICommand>("Commands.AddFuel", item, new FuelTransferRequest(5));
+
+            first.Execute();
+            Assert.Equal(3, item.GetValue("Fuel"));
+            second.Execute();
+            Assert.Equal(8, item.GetValue("Fuel"));
+        });
+    }
+
+    [Fact]
     public void SkipsGenerationWhenCompilationHasNoMarkedDeclarations()
     {
         const string source = """

@@ -57,19 +57,39 @@ internal sealed record BattleProgress(BattleFrame? Frame, int EventOffset, int? 
 
 internal sealed record BattleFrame(int Step, BattleStatus Status, int? WinnerPlayerId, int NextObjectId,
     int MeteoriteSpawnIndex, ShipState[] Ships, RocketState[] Rockets, MeteoriteState[] Meteorites,
-    OrderState[] Orders, BattleEvent[] Events)
+    OrderState[] Orders, BattleEvent[] Events,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CommandQueueState? CommandQueue = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] TransactionState? Transactions = null)
 {
-    internal BattleState Apply(BattleState previous, BattleEvent[] history) => previous with
+    internal BattleState Apply(BattleState previous, BattleEvent[] history)
     {
-        Step = Step,
-        Status = Status,
-        WinnerPlayerId = WinnerPlayerId,
-        NextObjectId = NextObjectId,
-        MeteoriteSpawnIndex = MeteoriteSpawnIndex,
-        Ships = Ships,
-        Rockets = Rockets,
-        Meteorites = Meteorites,
-        Orders = Orders,
-        Events = history
-    };
+        var transactions = previous.Transactions;
+        if (Transactions is { } delta)
+        {
+            GameState.Require(delta.ChangeLog is not null, "Invalid transaction progress.");
+            var merged = previous.Transactions is { ChangeLog: { Length: > 0 } existing }
+                ? [.. existing, .. delta.ChangeLog!]
+                : delta.ChangeLog!;
+            var limit = previous.Config.MaxTransactionLogEntries;
+            if (merged.Length > limit)
+                merged = merged[^limit..];
+            transactions = new TransactionState(delta.LastTransactionId, delta.CommitSequence, merged);
+        }
+
+        return previous with
+        {
+            Step = Step,
+            Status = Status,
+            WinnerPlayerId = WinnerPlayerId,
+            NextObjectId = NextObjectId,
+            MeteoriteSpawnIndex = MeteoriteSpawnIndex,
+            Ships = Ships,
+            Rockets = Rockets,
+            Meteorites = Meteorites,
+            Orders = Orders,
+            Events = history,
+            CommandQueue = CommandQueue ?? previous.CommandQueue,
+            Transactions = transactions
+        };
+    }
 }

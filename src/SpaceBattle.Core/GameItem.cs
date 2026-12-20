@@ -11,6 +11,8 @@ public sealed class GameItem(string? id = null) : IGameItem
     internal bool TryGetValue(string key, out object? value) => values.TryGetValue(key, out value);
 
     public void SetValue(string key, object value) => values[key] = value;
+
+    internal void RemoveValue(string key) => values.Remove(key);
 }
 
 [AttributeUsage(AttributeTargets.Interface)]
@@ -18,6 +20,9 @@ internal sealed class GenerateAdapterAttribute : Attribute;
 
 [AttributeUsage(AttributeTargets.Class)]
 internal sealed class GenerateCommandAttribute : Attribute;
+
+[AttributeUsage(AttributeTargets.Parameter)]
+internal sealed class CommandParameterAttribute : Attribute;
 
 [AttributeUsage(AttributeTargets.Class, AllowMultiple = true)]
 internal sealed class CompatibleRuleAttribute(string ruleName) : Attribute

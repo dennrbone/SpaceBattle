@@ -77,12 +77,17 @@ public sealed class BattleScheduler : IDisposable
 
     public GameProxy RestoreBattle(GameState state,
         IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies = null) =>
-        RestoreBattle(state, strategies, null);
+        RestoreBattle(state, strategies, null, null);
+
+    public GameProxy RestoreBattle(GameState state,
+        IReadOnlyDictionary<string, CollisionStrategyRegistration>? versionedStrategies) =>
+        RestoreBattle(state, null, null, versionedStrategies);
 
     internal GameProxy RestoreBattle(GameState state,
-        IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies, Func<BattleProgress, Task<bool>>? persist)
+        IReadOnlyDictionary<string, Func<IReadOnlyList<Ship>, ICommand>>? strategies, Func<BattleProgress, Task<bool>>? persist,
+        IReadOnlyDictionary<string, CollisionStrategyRegistration>? versionedStrategies = null)
     {
-        var battle = state.Restore(strategies, scopeParent: ScopeParent);
+        var battle = state.Restore(strategies, scopeParent: ScopeParent, versionedStrategies: versionedStrategies);
         battle.ClaimForScheduling(restoring: true);
         var proxy = new GameProxy(state.BattleId, state.Player1Id, state.Player2Id, battle,
             owner: null, services, state.PacketCapacity);
