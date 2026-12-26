@@ -76,6 +76,14 @@ public sealed partial class SpaceBattleServer
 
     public PlayerAccount GetPlayer(int playerId) => players[playerId].ToAccount();
 
+    public AuthSession? FindSession(Guid token) => sessions.GetValueOrDefault(token);
+
+    public void Logout(AuthSession session)
+    {
+        RequirePlayerId(session);
+        sessions.Remove(session.Token);
+    }
+
     private int RequirePlayerId(AuthSession session)
     {
         if (!sessions.TryGetValue(session.Token, out var stored) || stored.PlayerId != session.PlayerId)

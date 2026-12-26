@@ -2,7 +2,7 @@ namespace SpaceBattle.Core;
 
 public sealed partial class SpaceBattleServer
 {
-    public ProposalDecision AcceptProposal(AuthSession session, int proposalId)
+    public ProposalDecision AcceptProposal(AuthSession session, int proposalId, bool singleMatchPerEntry = false)
     {
         var playerId = RequirePlayerId(session);
         var proposal = proposals[proposalId];
@@ -23,7 +23,8 @@ public sealed partial class SpaceBattleServer
             proposal.Player1Id,
             proposal.Player1VersionId,
             proposal.Player2Id,
-            proposal.Player2VersionId);
+            proposal.Player2VersionId,
+            singleMatchPerEntry);
         return new ProposalDecision(proposal.ToModel(), assigned.ToInfo());
     }
 
@@ -40,6 +41,10 @@ public sealed partial class SpaceBattleServer
     }
 
     public BattleProposal GetProposal(int proposalId) => proposals[proposalId].ToModel();
+
+    public BattleProposal? GetPendingProposal(int playerId) =>
+        proposals.Values.FirstOrDefault(proposal => proposal.Status == ProposalStatus.Pending && proposal.Involves(playerId))
+            ?.ToModel();
 
     private sealed class ProposalState(
         int proposalId,

@@ -41,7 +41,8 @@ public sealed partial class SpaceBattleServer
             throw new InvalidOperationException("Battle must be started before observing.");
 
         host.Observers.Add(observer);
-        return new BattleSubscription(battleId, host.Battle.GetSnapshot(), () => host.Observers.Remove(observer));
+        return new BattleSubscription(battleId, host.Battle.GetSnapshot(), host.Battle.Events.TakeLast(60).ToArray(),
+            () => host.Observers.Remove(observer));
     }
 
     public BattleStepResult ExecuteBattleTurn(int battleId)
@@ -109,7 +110,12 @@ public sealed partial class SpaceBattleServer
         }
 
         foreach (var order in decided)
-            battle.Submit(order);
+        {
+            if (order.PlayerId == playerId)
+                battle.Submit(order);
+            else
+                host.RejectedOrders++;
+        }
     }
 
     private static void NotifyObservers(BattleHost host, int previousEventCount)

@@ -172,7 +172,7 @@ public sealed partial class Battle
             WinnerPlayerId = survivingPlayers[0];
             RecordEvent(new BattleEvent(BattleEventKind.WinnerDetermined, PlayerId: WinnerPlayerId));
         }
-        else if (survivingPlayers.Length == 0)
+        else if (survivingPlayers.Length == 0 || step == config.TurnLimit)
         {
             Status = BattleStatus.Draw;
             RecordEvent(new BattleEvent(BattleEventKind.BattleDrawn));

@@ -97,6 +97,8 @@ public sealed partial class Battle
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(config.RocketSpeed, nameof(config.RocketSpeed));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(config.MeteoriteSpeed, nameof(config.MeteoriteSpeed));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(config.RotationStepRadians, nameof(config.RotationStepRadians));
+        if (config.TurnLimit is int turnLimit)
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(turnLimit, nameof(config.TurnLimit));
 
         if (config.RocketAmmoCost is int ammoCost)
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(ammoCost, nameof(config.RocketAmmoCost));

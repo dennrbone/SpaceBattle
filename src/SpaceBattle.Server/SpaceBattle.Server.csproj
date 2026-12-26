@@ -9,6 +9,9 @@
   <ItemGroup>
     <ProjectReference Include="../SpaceBattle.Core/SpaceBattle.Core.csproj" />
     <Content Update="server.json" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="../../web/src/agents/*.cs">
+      <LogicalName>SpaceBattle.Server.Agents.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
     <InternalsVisibleTo Include="SpaceBattle.UnitTests" />
   </ItemGroup>
 

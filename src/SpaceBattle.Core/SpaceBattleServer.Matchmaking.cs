@@ -34,7 +34,12 @@ public sealed partial class SpaceBattleServer
             proposal.Status = ProposalStatus.Cancelled;
     }
 
-    public MatchmakingOutcome RunMatchmaking()
+    public IReadOnlyCollection<string> GetSelectedRules(int playerId) =>
+        selectedRules.GetValueOrDefault(playerId)?.ToArray() ?? [];
+
+    public bool IsParticipating(int playerId) => activeEntries.ContainsKey(playerId);
+
+    public MatchmakingOutcome RunMatchmaking(bool singleMatchPerEntry = false)
     {
         var busyPlayers = proposals.Values
             .Where(proposal => proposal.Status == ProposalStatus.Pending)
@@ -57,11 +62,15 @@ public sealed partial class SpaceBattleServer
                 if (commonRuleId is null)
                     continue;
 
+                var previouslyDeclined = declinedPairs.Contains(PairKey(first.PlayerId, second.PlayerId));
+                if (singleMatchPerEntry && previouslyDeclined)
+                    continue;
+
                 var candidate = new MatchCandidate(
                     first,
                     second,
                     ruleSets[commonRuleId],
-                    declinedPairs.Contains(PairKey(first.PlayerId, second.PlayerId)),
+                    previouslyDeclined,
                     CountPreviousMatches(first.PlayerId, second.PlayerId),
                     Math.Abs(players[first.PlayerId].Rating - players[second.PlayerId].Rating));
 
@@ -91,7 +100,8 @@ public sealed partial class SpaceBattleServer
             best.First.PlayerId,
             best.First.ProgramVersionId,
             best.Second.PlayerId,
-            best.Second.ProgramVersionId);
+            best.Second.ProgramVersionId,
+            singleMatchPerEntry);
         return new MatchmakingOutcome(MatchmakingKind.Assigned, null, assigned.ToInfo());
     }
 
@@ -114,7 +124,8 @@ public sealed partial class SpaceBattleServer
         int player1Id,
         int player1VersionId,
         int player2Id,
-        int player2VersionId)
+        int player2VersionId,
+        bool singleMatchPerEntry)
     {
         var battleId = nextBattleId++;
         var pinnedConfig = ruleSet.CreateBattleConfig(player1Id, player2Id);
@@ -127,6 +138,12 @@ public sealed partial class SpaceBattleServer
             player2Id,
             programVersions[player2VersionId]);
         battles.Add(battleId, host);
+        if (singleMatchPerEntry)
+        {
+            activeEntries.Remove(player1Id);
+            activeEntries.Remove(player2Id);
+        }
+
         return host;
     }
 

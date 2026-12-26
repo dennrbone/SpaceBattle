@@ -1,5 +1,7 @@
 using System.Net.Http.Headers;
 using System.Security.Claims;
+using System.Text.Json.Serialization;
+using SpaceBattle.Core;
 
 namespace SpaceBattle.Server;
 
@@ -18,6 +20,11 @@ public static class Program
         var options = builder.Configuration.GetRequiredSection("SpaceBattle").Get<ServerOptions>()!;
 
         builder.WebHost.UseUrls(options.Url);
+        builder.Services.AddSingleton(options);
+        builder.Services.AddSingleton<SpaceBattleServer>();
+        builder.Services.AddSingleton<BrowserLobby>();
+        builder.Services.ConfigureHttpJsonOptions(json =>
+            json.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
         builder.Services.AddSingleton(_ => new BattleServer(options.WorkerCount, options.CommandQuantum,
             options.InboxCapacity, options.GameQueueCapacity, options.QuantumMilliseconds));
         builder.Services.AddHostedService(services => new ServerLifecycle(services.GetRequiredService<BattleServer>(), options));
@@ -45,6 +52,7 @@ public static class Program
         app.UseWebSockets();
         app.MapGet("/health", () => Results.Ok());
         app.MapBattleWebSockets(app.Services.GetRequiredService<BattleServer>());
+        app.MapBrowserEndpoints();
 
         var lifecycle = app.Services.GetServices<IHostedService>().OfType<ServerLifecycle>().Single();
         app.Lifetime.ApplicationStopping.Register(lifecycle.BeginShutdown);

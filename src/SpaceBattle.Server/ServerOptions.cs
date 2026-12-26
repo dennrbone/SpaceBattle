@@ -11,6 +11,7 @@ internal sealed class ServerOptions
     public int GameQueueCapacity { get; init; } = 128;
     public int CommandQuantum { get; init; } = 8;
     public int QuantumMilliseconds { get; init; } = 10;
+    public int WebTurnMilliseconds { get; init; } = 250;
     public Dictionary<int, string> AgentTokens { get; init; } = [];
     public InitialGame[] Games { get; init; } = [];
 }

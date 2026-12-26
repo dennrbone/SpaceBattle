@@ -67,8 +67,36 @@ public sealed class ScheduledMatchTests
         var (lobby, battle) = CreateMatch(ValidFireProgram, ValidRotateProgram);
         await Assert.ThrowsAsync<ArgumentNullException>("lobby", () => server.RunMatchedBattleAsync(null!, battle.BattleId));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>("maxTurns", () => server.RunMatchedBattleAsync(lobby, battle.BattleId, 0));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>("turnInterval", () =>
+            server.RunMatchedBattleAsync(lobby, battle.BattleId, turnInterval: TimeSpan.FromMilliseconds(-1)));
         await Assert.ThrowsAsync<KeyNotFoundException>(() => server.RunMatchedBattleAsync(lobby, -1));
         Assert.Equal(battle.Player1Id, (await server.RunMatchedBattleAsync(lobby, battle.BattleId)).WinnerPlayerId);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PacedTurnRetriesBackpressureAndReportsShutdown(bool stopped)
+    {
+        var (lobby, battle) = CreateMatch(ValidRotateProgram, ValidRotateProgram);
+        var attempts = 0;
+        var match = new ScheduledMatch(lobby, battle.BattleId, 2, TimeSpan.FromMilliseconds(1),
+            scheduled =>
+            {
+                if (++attempts == 1)
+                    return Task.FromResult(false);
+
+                if (stopped)
+                    throw new InvalidOperationException("The scheduler has stopped.");
+
+                Assert.False(scheduled.ExecuteQuantum(1, TimeSpan.Zero));
+                return Task.FromResult(true);
+            });
+
+        Assert.False(match.ExecuteQuantum(1, TimeSpan.Zero));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => match.Completion.WaitAsync(ServerQueueTests.Timeout));
+        Assert.Contains(stopped ? "scheduler has stopped" : "turn limit", error.Message);
+        Assert.Equal(2, attempts);
     }
 
     [Fact]

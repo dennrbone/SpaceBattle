@@ -37,10 +37,12 @@ public sealed class BattleServer : IDisposable
         dispatcher.Register(gameId, new GameReceiver(gameId, new Battle(config), firstPlayerId, secondPlayerId, gameQueueCapacity));
     }
 
-    public async Task<BattleResultRecord> RunMatchedBattleAsync(SpaceBattleServer lobby, int battleId, int maxTurns = 100)
+    public async Task<BattleResultRecord> RunMatchedBattleAsync(SpaceBattleServer lobby, int battleId, int maxTurns = 100,
+        TimeSpan turnInterval = default)
     {
         ArgumentNullException.ThrowIfNull(lobby);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTurns);
+        ArgumentOutOfRangeException.ThrowIfLessThan(turnInterval, TimeSpan.Zero);
 
         var key = (lobby, battleId);
         if (!activeMatches.TryAdd(key, 0))
@@ -48,7 +50,7 @@ public sealed class BattleServer : IDisposable
 
         try
         {
-            var match = new ScheduledMatch(lobby, battleId, maxTurns);
+            var match = new ScheduledMatch(lobby, battleId, maxTurns, turnInterval, dispatcher.ScheduleMatch);
             if (!await dispatcher.ScheduleMatch(match))
                 throw new InvalidOperationException("The selected worker's inbox is full. Retry scheduling the match.");
 

@@ -24,6 +24,7 @@ public sealed record BattleConfig
 {
     public int Width { get; init; } = 10;
     public int Height { get; init; } = 10;
+    public int? TurnLimit { get; init; }
     public double ShipSpeed { get; init; } = 1d;
     public double RocketSpeed { get; init; } = 2d;
     public double MeteoriteSpeed { get; init; } = 1d;

@@ -8,20 +8,32 @@ internal sealed class ScheduledMatch : IScheduledGame
     private readonly TaskCompletionSource<BattleResultRecord> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly SpaceBattleServer lobby;
     private readonly int battleId;
+    private readonly TimeSpan turnInterval;
+    private readonly Func<IScheduledGame, Task<bool>> schedule;
     private int remainingTurns;
 
-    internal ScheduledMatch(SpaceBattleServer lobby, int battleId, int maxTurns)
+    internal ScheduledMatch(SpaceBattleServer lobby, int battleId, int maxTurns, TimeSpan turnInterval,
+        Func<IScheduledGame, Task<bool>> schedule)
     {
         this.lobby = lobby;
         this.battleId = battleId;
+        this.turnInterval = turnInterval;
+        this.schedule = schedule;
         remainingTurns = maxTurns;
-        turns.Enqueue(new ActionCommand(Advance));
+        if (turnInterval == TimeSpan.Zero)
+            turns.Enqueue(new ActionCommand(Advance));
     }
 
     internal Task<BattleResultRecord> Completion => completion.Task;
 
-    public bool ExecuteQuantum(int commandLimit, TimeSpan timeBudget) =>
-        turns.ExecuteQuantum(commandLimit, timeBudget);
+    public bool ExecuteQuantum(int commandLimit, TimeSpan timeBudget)
+    {
+        if (turnInterval == TimeSpan.Zero)
+            return turns.ExecuteQuantum(commandLimit, timeBudget);
+
+        Advance();
+        return false;
+    }
 
     private void Advance()
     {
@@ -54,7 +66,24 @@ internal sealed class ScheduledMatch : IScheduledGame
                 return;
             }
 
-            turns.Enqueue(new ActionCommand(Advance));
+            if (turnInterval == TimeSpan.Zero)
+                turns.Enqueue(new ActionCommand(Advance));
+            else
+                _ = ResumeAsync();
+        }
+        catch (Exception error)
+        {
+            completion.SetException(error);
+        }
+    }
+
+    private async Task ResumeAsync()
+    {
+        try
+        {
+            await Task.Delay(turnInterval);
+            while (!await schedule(this))
+                await Task.Delay(turnInterval);
         }
         catch (Exception error)
         {
