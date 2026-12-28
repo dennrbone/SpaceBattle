@@ -97,6 +97,8 @@ public sealed partial class GameProxy
         accepted = null;
         if (receipts.Check(playerId, replyToStep, messageId, orders) is { } known)
             return known;
+        if (PersistenceBlocked)
+            return ReplyReceipt.RetryLater;
         if (waitingTimer is not null && ReplyTimeRemaining() <= TimeSpan.Zero)
             BeginStop(BattleEndReason.ReplyTimeout);
         if (Stopping)
@@ -208,7 +210,7 @@ public sealed partial class GameProxy
     {
         lock (gate)
         {
-            if (detached)
+            if (detached || PersistenceBlocked)
                 return Completion;
             Unfreeze();
             if (!Stopping)
@@ -269,7 +271,7 @@ public sealed partial class GameProxy
             RequestRoute();
             return;
         }
-        if (PauseAtBoundary())
+        if (PauseAtBoundary() || PersistenceBlocked)
             return;
         if (publication is { } pending)
         {

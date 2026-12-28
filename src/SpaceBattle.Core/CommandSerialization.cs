@@ -3,6 +3,9 @@ using System.Text.Json.Serialization;
 
 namespace SpaceBattle.Core;
 
+// Only exceptions from the registered callbacks may reflect temporary codec unavailability.
+internal sealed class PropertyCodecException(string message, Exception cause) : Exception(message, cause);
+
 public sealed record SerializedValue(string Type, JsonElement Data)
 {
     private const string CodecPrefix = "codec:";
@@ -12,18 +15,24 @@ public sealed record SerializedValue(string Type, JsonElement Data)
     // so a custom value carries its portable codec ID and version alongside the encoded data.
     internal static SerializedValue FromProperty(BattleScope scope, string key, object value)
     {
+        ParameterCodec? codec = null;
         try
         {
             ArgumentNullException.ThrowIfNull(value);
-            if (!scope.Codecs.TryGetValue(value.GetType(), out var codec))
+            if (!scope.Codecs.TryGetValue(value.GetType(), out codec))
                 return FromObject(value);
             scope.RequirePropertyCodec(codec.PropertyTypeId, codec.Version);
-            var encoded = new EncodedProperty(codec.Version, FromObject(codec.Encode(value)));
+            var data = FromObject(InvokeCodec(codec.Encode, value, "Encoding"));
+            // Progress records bypass full snapshot validation. Check readability before appending.
+            DecodeProperty(codec, data);
+            var encoded = new EncodedProperty(codec.Version, data);
             return new(CodecPrefix + codec.PropertyTypeId, JsonSerializer.SerializeToElement(encoded, GameState.Json));
         }
         catch (Exception error)
         {
-            throw new InvalidDataException($"Cannot save property '{key}'. Check its type and registered codec: {error.Message}", error);
+            var detail = codec is null ? "Check its type and codec registration." :
+                $"Codec '{codec.PropertyTypeId}' version '{codec.Version}'.";
+            throw new InvalidDataException($"Cannot save property '{key}'. {detail} {error.Message}", error);
         }
     }
 
@@ -37,13 +46,31 @@ public sealed record SerializedValue(string Type, JsonElement Data)
             var encoded = Data.Deserialize<EncodedProperty>(GameState.Json);
             GameState.Require(encoded?.Value is not null, "Missing encoded property value.");
             var codec = scope.RequirePropertyCodec(Type[CodecPrefix.Length..], encoded.Version);
-            var decoded = codec.Decode(encoded.Value.ToObject());
-            GameState.Require(decoded?.GetType() == codec.ValueType, $"Invalid result from codec '{codec.PropertyTypeId}'.");
-            return decoded!;
+            return DecodeProperty(codec, encoded.Value);
         }
         catch (Exception error)
         {
             throw new InvalidDataException($"Cannot restore property '{key}': {error.Message}", error);
+        }
+    }
+
+    private static object DecodeProperty(ParameterCodec codec, SerializedValue data)
+    {
+        var decoded = InvokeCodec(codec.Decode, data.ToObject(), "Decoding");
+        GameState.Require(decoded?.GetType() == codec.ValueType, $"Invalid result from codec '{codec.PropertyTypeId}'.");
+        return decoded!;
+    }
+
+    private static object InvokeCodec(Func<object, object> operation, object value, string operationName)
+    {
+        try
+        {
+            return operation(value);
+        }
+        catch (Exception error)
+        {
+            // A custom exception message may contain the input value or credentials.
+            throw new PropertyCodecException($"{operationName} failed ({error.GetType().Name}).", error);
         }
     }
 

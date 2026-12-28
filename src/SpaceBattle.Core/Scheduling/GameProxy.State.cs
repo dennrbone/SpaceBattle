@@ -13,6 +13,11 @@ public sealed partial class GameProxy
 
     private Func<BattleProgress, Task<bool>>? persistProgress;
     private PendingPublication? publication;
+    private const int CodecRetries = 3;
+    private int codecFailures;
+    private volatile string? serializationFailure;
+    internal bool PersistenceBlocked => serializationFailure is not null;
+    internal Action<int, string, bool>? ReportSerializationFailure { get; set; }
     private Exception? commandFailure;
     private int committedEvents;
     private int committedBattleStep;
@@ -113,7 +118,17 @@ public sealed partial class GameProxy
         lock (gate)
             RequireFrozen();
         // The server holds its per-battle admission gate for the entire frozen operation.
-        return CaptureFrozen();
+        if (serializationFailure is { } failure)
+            throw new InvalidDataException(failure);
+        try
+        {
+            return CaptureFrozen();
+        }
+        catch (InvalidDataException error)
+        {
+            RecordSerializationFailure(error);
+            throw;
+        }
     }
 
     private GameState CaptureFrozen() =>
@@ -130,6 +145,7 @@ public sealed partial class GameProxy
         lock (gate)
         {
             RequireFrozen();
+            codecFailures = 0;
             committedEvents = state.Battle.Events.Length;
             committedBattleStep = state.Battle.Step;
             committedRequestStep = state.Cycle.PublishedSteps.LastOrDefault(-1);
@@ -176,8 +192,8 @@ public sealed partial class GameProxy
                 return (receipt, expected);
         }
 
-        var progress = CaptureProgress(packet);
-        if (!await persist(progress).ConfigureAwait(false))
+        var progress = await SaveProgressAsync(packet, persist).ConfigureAwait(false);
+        if (progress is null)
             return (ReplyReceipt.RetryLater, null);
         lock (gate)
         {
@@ -189,6 +205,7 @@ public sealed partial class GameProxy
 
     private void MarkProgressSaved(BattleProgress progress)
     {
+        codecFailures = 0;
         if (progress.Scope is not null)
             committedScope = progress.Scope;
         if (progress.Frame is { } frame)
@@ -210,29 +227,58 @@ public sealed partial class GameProxy
         _ = Task.Run(() => PersistPublicationAsync(pending));
     }
 
-    private async Task PersistPublicationAsync(PendingPublication pending)
+    private async Task<BattleProgress?> SaveProgressAsync(QueuedPacket? packet, Func<BattleProgress, Task<bool>> persist)
     {
-        BattleProgress? progress;
         try
         {
-            progress = CaptureProgress();
+            var progress = CaptureProgress(packet);
+            return await persist(progress).ConfigureAwait(false) ? progress : null;
         }
-        catch (InvalidDataException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or TimeoutException)
         {
-            // Keep the publication pending like a failed write. A checkpoint can still freeze
-            // the battle and report the property error; shutdown can detach the last durable state.
-            progress = null;
+            // A storage callback can report temporary unavailability by returning false or throwing.
+            return null;
         }
-        var saved = progress is not null && await persistProgress!(progress).ConfigureAwait(false);
-        if (!saved)
-            await Task.Delay(50).ConfigureAwait(false);
+        catch (Exception error)
+        {
+            // A background publication has no awaiting caller. Fail closed and let the
+            // scheduler release the boundary even for unexpected serialization errors.
+            RecordSerializationFailure(error);
+            return null;
+        }
+    }
+
+    // Capture runs either at a frozen boundary or with running set. In both cases
+    // no other writer can enter until this attempt finishes.
+    private void RecordSerializationFailure(Exception error)
+    {
+        var reason = error is InvalidDataException ? error.Message : $"Cannot persist progress ({error.GetType().Name}).";
+        var retry = error.InnerException is PropertyCodecException && ++codecFailures <= CodecRetries;
+        if (!retry)
+        {
+            serializationFailure = reason;
+            // End local execution without closing receipts or publishing a battle result.
+            completion.TrySetException(new InvalidDataException(reason));
+        }
+        if (!retry || codecFailures == 1)
+            ReportSerializationFailure?.Invoke(cycle!.Battle.Step, reason, retry);
+    }
+
+    private async Task PersistPublicationAsync(PendingPublication pending)
+    {
+        var progress = await SaveProgressAsync(null, persistProgress!).ConfigureAwait(false);
+        if (progress is null && !PersistenceBlocked)
+        {
+            var delay = TimeSpan.FromMilliseconds(50 << Math.Min(pending.Failures++, 4));
+            await Task.Delay(delay, services!.Clock).ConfigureAwait(false);
+        }
 
         lock (gate)
         {
             running = false;
-            if (saved)
+            if (progress is not null)
             {
-                MarkProgressSaved(progress!);
+                MarkProgressSaved(progress);
                 publication = null;
                 if (pending.Request is null)
                     committedFinish = true;
@@ -249,7 +295,10 @@ public sealed partial class GameProxy
         openRequest = request;
     }
 
-    private sealed record PendingPublication(BattleSnapshotRequest? Request);
+    private sealed record PendingPublication(BattleSnapshotRequest? Request)
+    {
+        internal int Failures;
+    }
 
     internal void Resume()
     {
@@ -259,7 +308,7 @@ public sealed partial class GameProxy
 
     private void Unfreeze()
     {
-        if (pause is null)
+        if (pause is null || PersistenceBlocked)
             return;
         pause.TrySetResult();
         pause = null;

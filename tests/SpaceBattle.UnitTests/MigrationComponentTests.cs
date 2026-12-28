@@ -182,10 +182,246 @@ public sealed class MigrationComponentTests
         Assert.Equal(2, saved.Accepted.Length);
     }
 
-    private static async Task<string> SaveStampedBattle()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SerializationFailureSuspendsOnlyTheOwnerAndRestartReplaysDurablePackets(bool missing)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        var attempts = 0;
+        var parent = GameItemSerializationTests.Extensions(missing ? null : "1", encode: marker =>
+        {
+            if (marker.Number == 101)
+            {
+                Interlocked.Increment(ref attempts);
+                throw new InvalidOperationException("private-codec-payload");
+            }
+            return marker.Number;
+        });
+        var battle = new Battle(parent, GameItemSerializationTests.Config);
+        var item = battle.GetGameItem("Ship:10");
+        item.SetValue("Shield", 100);
+        item.SetValue("Armor", 50);
+        var path = await SaveStampedBattle(battle);
+        var recovery = Directory.CreateTempSubdirectory().FullName;
+        var moved = Guid.NewGuid();
+        var empty = Guid.NewGuid();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var stamp = new BattleOrder(1, 10, "Stamp");
+        using var logs = new CompactionLog();
+        await using var target = await Node.StartAsync(nodeId: 1, scopeParent: GameItemSerializationTests.Extensions());
+        await using (var source = await Node.StartAsync(target.Client.BaseAddress!.AbsoluteUri, directory: path,
+            scopeParent: parent, logs: logs))
+        {
+            await WaitAtTenAsync(source.Service);
+            var receiver = source.Scheduler.Receiver;
+            var order = BattleOrder.Move(1, 10);
+            Assert.Equal(ReplyReceipt.Accepted, (await receiver.ReceiveAsync(1, 1, 0, moved, [order])).Receipt);
+            Assert.Equal(ReplyReceipt.Accepted, (await receiver.ReceiveAsync(1, 2, 0, empty, [])).Receipt);
+            await WaitForRequestAsync(source, 10, token);
+            var committed = await WaitAtTenAsync(source.Service, 20);
+            Assert.Equal(new Vector2D(2, 1), committed.Battle.Ships[0].Position);
+            var file = Path.Combine(path, "1.json");
+            var before = File.ReadAllBytes(file);
+            var finish = receiver.GetBattleFinished(1, 1)!;
+            Assert.Equal(ReplyReceipt.Accepted, (await receiver.ReceiveAsync(1, 1, 10, first, [stamp])).Receipt);
+            Assert.Equal(ReplyReceipt.Accepted, (await receiver.ReceiveAsync(1, 2, 10, second, [])).Receipt);
+            await logs.Suspended.Task.WaitAsync(token);
+            Assert.Null(receiver.GetOpenRequest(1, 1));
+            Assert.False(finish.IsCompleted);
+            Assert.Equal(ReplyReceipt.Accepted, (await receiver.ReceiveAsync(1, 1, 10, first, [stamp])).Receipt);
+            Assert.Equal(ReplyReceipt.MessageIdConflict, (await receiver.ReceiveAsync(1, 1, 10, first, [])).Receipt);
+            for (var i = 0; i < 10; i++)
+                Assert.Equal(ReplyReceipt.RetryLater, (await receiver.ReceiveAsync(1, 1, 20, Guid.NewGuid(), [])).Receipt);
+
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() => source.Service.CheckpointAsync(1));
+            Assert.Contains("Marker", error.Message);
+            var move = new MoveBattleRequest(1, Guid.NewGuid());
+            await Assert.ThrowsAsync<InvalidDataException>(() => source.Service.MoveAsync(1, move));
+            Assert.Null(source.Service.GetStatus(1, move.TransferId));
+            Assert.True(receiver.IsParticipant(1, 1));
+            Assert.False(target.Scheduler.Receiver.IsParticipant(1, 1));
+
+            // Four workers, assigned by battle ID modulo four.
+            foreach (var id in new[] { 5, 2 })
+            {
+                await source.Service.CreateAsync(id, new(1, 2, GameItemSerializationTests.Config), 2, null);
+                await WaitForRequestAsync(source, 0, token, id);
+                Assert.Equal(ReplyReceipt.Accepted, (await receiver.ReceiveAsync(id, 1, 0, Guid.NewGuid(), [])).Receipt);
+                Assert.Equal(ReplyReceipt.Accepted, (await receiver.ReceiveAsync(id, 2, 0, Guid.NewGuid(), [])).Receipt);
+                await WaitForRequestAsync(source, 1, token, id);
+            }
+            await source.StopAsync().WaitAsync(token);
+            Assert.Equal(missing ? 0 : 4, attempts);
+            Assert.Equal(before, File.ReadAllBytes(file));
+            File.Copy(file, Path.Combine(recovery, "1.json"));
+            var progress = Directory.CreateDirectory(Path.Combine(recovery, "1.progress"));
+            foreach (var record in Directory.GetFiles(Path.Combine(path, "1.progress"), "*.json"))
+                File.Copy(record, Path.Combine(progress.FullName, Path.GetFileName(record)));
+        }
+        var failure = Assert.Single(logs.Messages, message => message.Contains("suspended"));
+        Assert.Contains("Battle 1 step 20", failure);
+        Assert.Contains("Marker", failure);
+        Assert.Contains(missing ? "cannot be serialized" : "Codec 'marker' version '1'. Encoding failed (InvalidOperationException)", failure);
+        Assert.Equal(missing ? 0 : 1, logs.Messages.Count(message => message.Contains("Retry pending")));
+        Assert.DoesNotContain(logs.Messages, message => message.Contains("private-codec-payload"));
+
+        await using var restarted = await Node.StartAsync(target.Client.BaseAddress!.AbsoluteUri, directory: recovery,
+            scopeParent: GameItemSerializationTests.Extensions());
+        await WaitForRequestAsync(restarted, 20, token);
+        var saved = await restarted.Service.CheckpointAsync(1);
+        AssertStamp(saved, 101);
+        Assert.Equal(new Vector2D(2, 1), saved.Battle.Ships[0].Position);
+        Assert.Equal(new[] { moved, empty, first, second }, saved.Accepted.Select(packet => packet.MessageId));
+        Assert.Equal(ReplyReceipt.Accepted, (await restarted.Service.ReceiveAsync(1, 1, 10, first, [stamp])).Receipt);
+        Assert.Equal(TransferPhase.Committed, (await restarted.Service.MoveAsync(1, new(1, Guid.NewGuid()))).Phase);
+        Assert.False(restarted.Scheduler.Receiver.IsParticipant(1, 1));
+        AssertStamp(await target.Service.CheckpointAsync(1), 101);
+    }
+
+    [Fact]
+    public async Task CompactionCannotReplaceTheCheckpointWithAnUnreadableProperty()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var battle = GameItemSerializationTests.PreparedBattle();
+        battle.Submit(new BattleOrder(1, 10, "Stamp"));
+        Assert.True(battle.ProcessNextCommand()!.Value.Succeeded);
+        var path = await SaveStampedBattle(battle);
+        var file = Path.Combine(path, "1.json");
+        var before = File.ReadAllBytes(file);
+        // Only a full checkpoint includes the old value in the transaction history.
+        var parent = GameItemSerializationTests.Extensions(encode: marker => marker.Number == 100
+            ? new object() : marker.Number);
+        using var logs = new CompactionLog();
+        await using var node = await Node.StartAsync(directory: path, scopeParent: parent, logs: logs);
+        var step = await ReachCompactionThreshold(1);
+        Assert.IsType<InvalidDataException>(await logs.Failure.Task.WaitAsync(timeout.Token));
+        Assert.True(logs.Suspended.Task.IsCompletedSuccessfully);
+        Assert.Equal(ReplyReceipt.RetryLater, (await node.Service.ReceiveAsync(1, 2, step, Guid.NewGuid(), [])).Receipt);
+
+        // Observe another maintenance cycle without relying on the timer's wall-clock phase.
+        await node.Service.CreateAsync(2, new(1, 2, GameItemSerializationTests.Config), 2, null);
+        await ReachCompactionThreshold(2);
+        while (Directory.GetFiles(Path.Combine(path, "2.progress"), "*.json").Length >= 128)
+            await Task.Delay(5, timeout.Token);
+        await node.StopAsync().WaitAsync(timeout.Token);
+        Assert.Single(logs.Messages, message => message.Contains("Unable to compact progress"));
+        Assert.Equal(before, File.ReadAllBytes(file));
+        Assert.Equal(128, Directory.GetFiles(Path.Combine(path, "1.progress"), "*.json").Length);
+
+        async Task<int> ReachCompactionThreshold(int id)
+        {
+            // Opening + 42 pairs of receipts and publications + one receipt = 128 records.
+            var minimum = 0;
+            for (var index = 0; index < 42; index++)
+            {
+                var open = await WaitForRequestAsync(node, minimum, timeout.Token, id);
+                foreach (var player in new[] { 1, 2 })
+                    Assert.Equal(ReplyReceipt.Accepted, (await node.Service.ReceiveAsync(id, player,
+                        open.Snapshot.Step, Guid.NewGuid(), [])).Receipt);
+                minimum = open.Snapshot.Step + 1;
+            }
+            var last = await WaitForRequestAsync(node, minimum, timeout.Token, id);
+            Assert.Equal(ReplyReceipt.Accepted, (await node.Service.ReceiveAsync(id, 1, last.Snapshot.Step, Guid.NewGuid(), [])).Receipt);
+            return last.Snapshot.Step;
+        }
+    }
+
+    [Fact]
+    public async Task UnreadableCodecOutputAfterStageAbortsBeforeOwnershipChanges()
+    {
+        var failNext = 0;
+        using var logs = new CompactionLog();
+        await using var target = await Node.StartAsync(nodeId: 1, scopeParent: GameItemSerializationTests.Extensions(),
+            intercept: async (context, next) =>
+            {
+                if (Equals(context.Request.RouteValues["operation"], "stage"))
+                    Interlocked.Exchange(ref failNext, 1);
+                await next(context);
+            });
+        var parent = GameItemSerializationTests.Extensions(encode: marker =>
+            Interlocked.Exchange(ref failNext, 0) == 1 ? "private-codec-payload" : marker.Number);
+        await using var source = await Node.StartAsync(target.Client.BaseAddress!.AbsoluteUri, directory: await SaveStampedBattle(),
+            scopeParent: parent, logs: logs);
+        await WaitAtTenAsync(source.Service);
+        var id = Guid.NewGuid();
+        var stamp = new BattleOrder(1, 10, "Stamp");
+        Assert.Equal(ReplyReceipt.Accepted, (await source.Service.ReceiveAsync(1, 1, 0, id, [stamp])).Receipt);
+        var result = await source.Service.MoveAsync(1, new(1, Guid.NewGuid()));
+        Assert.Equal(TransferPhase.Aborted, result.Phase);
+        Assert.True(source.Scheduler.Receiver.IsParticipant(1, 1));
+        Assert.False(target.Scheduler.Receiver.IsParticipant(1, 1));
+        Assert.Contains(logs.Messages, message => message.Contains("Decoding failed (InvalidCastException)"));
+        Assert.DoesNotContain(logs.Messages, message => message.Contains("private-codec-payload"));
+        Assert.Equal(ReplyReceipt.Accepted, (await source.Service.ReceiveAsync(1, 1, 0, id, [stamp])).Receipt);
+        Assert.Equal(ReplyReceipt.Accepted, (await source.Service.ReceiveAsync(1, 2, 0, Guid.NewGuid(), [])).Receipt);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await WaitForRequestAsync(source, 10, timeout.Token);
+        AssertStamp(await source.Service.CheckpointAsync(1), 101);
+    }
+
+    [Fact]
+    public async Task TransientCodecFailureRetriesPublicationWithoutExecutingTheCommandAgain()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var attempts = 0;
+        using var logs = new CompactionLog();
+        var parent = GameItemSerializationTests.Extensions(encode: marker =>
+        {
+            if (marker.Number == 101 && Interlocked.Increment(ref attempts) <= 2)
+                throw new InvalidOperationException("private-codec-payload");
+            return marker.Number;
+        });
+        await using var node = await Node.StartAsync(directory: await SaveStampedBattle(), scopeParent: parent, logs: logs);
+        await WaitAtTenAsync(node.Service);
+        Assert.Equal(ReplyReceipt.Accepted, (await node.Service.ReceiveAsync(1, 1, 0, Guid.NewGuid(), [new(1, 10, "Stamp")])).Receipt);
+        Assert.Equal(ReplyReceipt.Accepted, (await node.Service.ReceiveAsync(1, 2, 0, Guid.NewGuid(), [])).Receipt);
+        await WaitForRequestAsync(node, 10, timeout.Token);
+        AssertStamp(await node.Service.CheckpointAsync(1), 101);
+        Assert.Single(logs.Messages, message => message.Contains("Retry pending"));
+        Assert.DoesNotContain(logs.Messages, message => message.Contains("private-codec-payload") || message.Contains("suspended"));
+    }
+
+    [Fact]
+    public async Task FailedAdmissionDoesNotRememberAnUnsavedUuidAndDiskErrorsAreLoggedOnce()
+    {
+        var path = await SaveStampedBattle();
+        var unavailable = true;
+        var parent = GameItemSerializationTests.Extensions(encode: marker => unavailable
+            ? throw new IOException("codec offline") : marker.Number);
+        using var logs = new CompactionLog();
+        await using var node = await Node.StartAsync(directory: path, scopeParent: parent, logs: logs);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await WaitForRequestAsync(node, 0, timeout.Token);
+        while (node.Scheduler.GetWorkerLoads().Sum(load => load.WaitingBattles) == 0)
+            await Task.Delay(5, timeout.Token);
+        var id = Guid.NewGuid();
+        Assert.Equal(ReplyReceipt.RetryLater, (await node.Service.ReceiveAsync(1, 1, 0, id, [])).Receipt);
+        unavailable = false;
+        var progress = Path.Combine(path, "1.progress");
+        Directory.Move(progress, progress + ".backup");
+        File.WriteAllText(progress, "unwritable directory");
+        try
+        {
+            for (var i = 0; i < 3; i++)
+                Assert.Equal(ReplyReceipt.RetryLater, (await node.Service.ReceiveAsync(1, 1, 0, id, [])).Receipt);
+            Assert.Single(logs.Messages, message => message.Contains("Unable to persist progress"));
+        }
+        finally
+        {
+            File.Delete(progress);
+            Directory.Move(progress + ".backup", progress);
+        }
+        Assert.Equal(ReplyReceipt.Accepted, (await node.Service.ReceiveAsync(1, 1, 0, id, [new(1, 10, "Stamp")])).Receipt);
+        Assert.Equal(id, Assert.Single((await node.Service.CheckpointAsync(1)).Accepted).MessageId);
+    }
+
+    private static async Task<string> SaveStampedBattle(Battle? battle = null)
     {
         var path = Directory.CreateTempSubdirectory().FullName;
-        var state = GameState.Create(1, 1, 2, GameItemSerializationTests.PreparedBattle(), 2) with
+        var state = GameState.Create(1, 1, 2, battle ?? GameItemSerializationTests.PreparedBattle(), 2) with
         {
             Player1Login = "alice", Player2Login = "bob"
         };
@@ -1186,13 +1422,13 @@ public sealed class MigrationComponentTests
         Assert.True(MigrationOptions.Authorizes(context, PeerKey));
     }
 
-    private static async Task<GameState> WaitAtTenAsync(BattleMigration service)
+    private static async Task<GameState> WaitAtTenAsync(BattleMigration service, int minimumStep = 10)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         while (true)
         {
             var state = await service.CheckpointAsync(1);
-            if (state.Battle.Step >= 10)
+            if (state.Battle.Step >= minimumStep)
                 return state;
             await Task.Delay(5, timeout.Token);
         }
@@ -1204,11 +1440,12 @@ public sealed class MigrationComponentTests
         Player2Login = "bob"
     };
 
-    private static async Task<BattleSnapshotRequest> WaitForRequestAsync(Node node, int minimumStep, CancellationToken token)
+    private static async Task<BattleSnapshotRequest> WaitForRequestAsync(Node node, int minimumStep, CancellationToken token,
+        int battleId = 1)
     {
         while (true)
         {
-            if (node.Scheduler.Receiver.GetOpenRequest(1, 1) is { } open && open.Snapshot.Step >= minimumStep)
+            if (node.Scheduler.Receiver.GetOpenRequest(battleId, 1) is { } open && open.Snapshot.Step >= minimumStep)
                 return open;
             await Task.Delay(5, token);
         }
@@ -1216,17 +1453,23 @@ public sealed class MigrationComponentTests
 
     private sealed class CompactionLog : ILoggerProvider, ILogger
     {
+        internal ConcurrentQueue<string> Messages { get; } = new();
+        internal TaskCompletionSource Suspended { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource<Exception?> Failure { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource RollbackFailed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public ILogger CreateLogger(string categoryName) => this;
-        public bool IsEnabled(LogLevel logLevel) => logLevel is LogLevel.Debug or LogLevel.Warning;
+        public bool IsEnabled(LogLevel logLevel) => logLevel is LogLevel.Debug or LogLevel.Warning or LogLevel.Error;
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
-            if (formatter(state, exception).StartsWith("Unable to compact progress", StringComparison.Ordinal))
+            var message = formatter(state, exception);
+            Messages.Enqueue(message + exception);
+            if (message.Contains("suspended", StringComparison.Ordinal))
+                Suspended.TrySetResult();
+            if (message.StartsWith("Unable to compact progress", StringComparison.Ordinal))
                 Failure.TrySetResult(exception);
-            if (formatter(state, exception).StartsWith("Awaiting a writable journal", StringComparison.Ordinal))
+            if (message.StartsWith("Awaiting a writable journal", StringComparison.Ordinal))
                 RollbackFailed.TrySetResult();
         }
         public void Dispose() { }
