@@ -187,6 +187,51 @@ public sealed class GameStateTests
     }
 
     [Fact]
+    public async Task FailedWritesRetryTheSamePublicationUntilStorageRecovers()
+    {
+        var sink = new SnapshotQueue();
+        using var scheduler = new BattleScheduler(1, sink);
+        var state = GameState.Create(31, 1, 2, new Battle(10, 10), 2);
+        var attempts = 0;
+        var proxy = scheduler.RestoreBattle(state, null, progress =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+                throw new IOException("disk offline");
+            state = progress.Apply(state);
+            return Task.FromResult(true);
+        });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        proxy.Resume();
+        var published = await sink.Messages.Reader.ReadAsync(timeout.Token);
+        Assert.Equal(2, attempts);
+        Assert.Same(state.OpenRequest, published);
+        Assert.Equal(new[] { 0 }, state.Cycle.PublishedSteps);
+        await proxy.FreezeAsync().WaitAsync(timeout.Token);
+        scheduler.Relinquish(31, proxy);
+    }
+
+    [Fact]
+    public async Task InvalidProgressStopsLocalExecutionWithoutPublishingOrHangingFreeze()
+    {
+        var sink = new SnapshotQueue();
+        using var scheduler = new BattleScheduler(1, sink);
+        var state = GameState.Create(31, 1, 2, new Battle(10, 10), 2);
+        var proxy = scheduler.RestoreBattle(state, null, _ => throw new JsonException("private-payload"));
+        var finish = scheduler.Receiver.GetBattleFinished(31, 1)!;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        proxy.Resume();
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => proxy.Completion.WaitAsync(timeout.Token));
+        Assert.Contains(nameof(JsonException), error.Message);
+        Assert.DoesNotContain("private-payload", error.Message);
+        Assert.Same(proxy.Completion, proxy.StopAsync());
+        await proxy.FreezeAsync().WaitAsync(timeout.Token);
+        Assert.Equal(error.Message, Assert.Throws<InvalidDataException>(proxy.CaptureState).Message);
+        Assert.False(finish.IsCompleted);
+        Assert.False(sink.Messages.Reader.TryRead(out _));
+        scheduler.Relinquish(31, proxy);
+    }
+
+    [Fact]
     public async Task PublicationWaitsForDiskAndRetryWithoutOccupyingTheSharedWorker()
     {
         var sink = new SnapshotQueue();

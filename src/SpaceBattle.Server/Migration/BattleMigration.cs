@@ -68,7 +68,7 @@ internal sealed class BattleMigration : BackgroundService
             catch (Exception error) when (StorageOrSnapshotError(error) || error is InvalidOperationException)
             {
                 slot.Unavailable = true;
-                logger.LogError(error, "Unable to load battle {BattleId}. Its file is preserved.", id);
+                logger.LogError(ForLog(error), "Unable to load battle {BattleId}. Its file is preserved.", id);
             }
         }
     }
@@ -273,7 +273,7 @@ internal sealed class BattleMigration : BackgroundService
             }
             catch (Exception error) when (PeerError(error) || StorageOrSnapshotError(error) || error is InvalidOperationException)
             {
-                logger.LogWarning(error, "Transfer {TransferId} could not reach the ownership boundary.", ticket.TransferId);
+                logger.LogWarning(ForLog(error), "Transfer {TransferId} could not reach the ownership boundary.", ticket.TransferId);
                 await AbortSourceAsync(slot, ticket);
             }
         }
@@ -515,12 +515,12 @@ internal sealed class BattleMigration : BackgroundService
             await game.FreezeAsync();
             try
             {
-                if (journal.Ownership == LocalOwnership.Owned)
+                if (journal.Ownership == LocalOwnership.Owned && !game.PersistenceBlocked)
                     await SaveCheckpointAsync(slot, journal with { Snapshot = game.CaptureState() });
             }
             catch (Exception error) when (StorageOrSnapshotError(error))
             {
-                logger.LogWarning(error, "Unable to checkpoint battle {BattleId} at shutdown.", journal.BattleId);
+                logger.LogWarning(ForLog(error), "Unable to checkpoint battle {BattleId} at shutdown.", journal.BattleId);
             }
             finally
             {
@@ -535,7 +535,7 @@ internal sealed class BattleMigration : BackgroundService
     }
 
     private static bool NeedsCheckpoint(Slot slot, BattleJournal journal) =>
-        journal.Ownership == LocalOwnership.Owned &&
+        slot.Game is { PersistenceBlocked: false } && journal.Ownership == LocalOwnership.Owned &&
         Volatile.Read(ref slot.Sequence) - journal.ProgressSequence >= CheckpointInterval;
 
     private async Task ReconcileAsync(Slot slot)
@@ -561,7 +561,7 @@ internal sealed class BattleMigration : BackgroundService
             }
             catch (Exception error) when (StorageOrSnapshotError(error) || error is InvalidOperationException)
             {
-                logger.LogDebug(error, "Unable to compact progress for battle {BattleId}.", journal.BattleId);
+                logger.LogDebug(ForLog(error), "Unable to compact progress for battle {BattleId}.", journal.BattleId);
             }
         }
         if (journal.Ownership == LocalOwnership.Released)
@@ -598,7 +598,17 @@ internal sealed class BattleMigration : BackgroundService
     private void Activate(Slot slot)
     {
         var state = slot.Journal!.Snapshot!;
+        var battleId = state.BattleId;
         slot.Game = scheduler.RestoreBattle(state, null, progress => PersistProgressAsync(slot, progress), strategies);
+        slot.Game.ReportSerializationFailure = (step, reason, retry) =>
+        {
+            if (retry)
+                logger.LogWarning("Battle {BattleId} step {Step} serialization failed. Retry pending. {Reason}",
+                    battleId, step, reason);
+            else
+                logger.LogError("Battle {BattleId} step {Step} suspended. Fix serialization and restart. {Reason}",
+                    battleId, step, reason);
+        };
         if (state.OpenRequest is { } open)
             snapshots.Enqueue(open);
         slot.Game.Resume();
@@ -630,11 +640,15 @@ internal sealed class BattleMigration : BackgroundService
         {
             await store.AppendAsync(journal.BattleId, journal.Epoch, sequence, progress).ConfigureAwait(false);
             Volatile.Write(ref slot.Sequence, sequence);
+            slot.WriteFailed = false;
             return true;
         }
-        catch (Exception error) when (StorageOrSnapshotError(error))
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            logger.LogWarning(error, "Unable to persist progress {Sequence} for battle {BattleId}.", sequence, journal.BattleId);
+            if (!slot.WriteFailed)
+                logger.LogWarning(error, "Unable to persist progress {Sequence} for battle {BattleId}. Retry pending.",
+                    sequence, journal.BattleId);
+            slot.WriteFailed = true;
             return false;
         }
     }
@@ -673,6 +687,10 @@ internal sealed class BattleMigration : BackgroundService
     internal static bool StorageOrSnapshotError(Exception error) => error is IOException or InvalidDataException or UnauthorizedAccessException or
         JsonException or ArgumentException or FormatException or KeyNotFoundException or NullReferenceException;
 
+    // Keep the property diagnostic, never the nested exception supplied by a codec.
+    private static Exception ForLog(Exception error) =>
+        error is InvalidDataException ? new InvalidDataException(error.Message) : error;
+
     private static bool PeerError(Exception error) => error is HttpRequestException or OperationCanceledException or KeyNotFoundException;
 
     public override void Dispose()
@@ -688,6 +706,7 @@ internal sealed class BattleMigration : BackgroundService
         internal readonly SemaphoreSlim Confirmation = new(1, 1);
         internal volatile BattleJournal? Journal;
         internal long Sequence;
+        internal bool WriteFailed;
         internal volatile bool Unavailable;
         internal volatile TransferTicket? Rollback;
         internal GameProxy? Game;
