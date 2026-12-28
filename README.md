@@ -292,6 +292,26 @@ if (order.Kind.StandardKind is BattleOrderKind kind)
 dotnet test --filter "FullyQualifiedName~OcpRuleTests|FullyQualifiedName~OcpOrderTests|FullyQualifiedName~OrderIdentifierTests|FullyQualifiedName~ParameterCodecTests|FullyQualifiedName~RepeatedParametersRetain|FullyQualifiedName~DoubleMove|FullyQualifiedName~RestartFinishesAnInterruptedTransfer|FullyQualifiedName~AdapterGeneratorTests"
 ```
 
+## Как сохранить дополнительное свойство GameItem
+
+В команде вызовите `item.SetValue("Signal", 42)` на полученном `IGameItem`. В макрокоманде пишите в переданный буфер: при ошибке следующей операции откатится и создание нового ключа. Для `int`, `long`, конечного `double`, `bool`, `string`, `Vector2D`, `PendingRocket` и `FuelTransferRequest` отдельная настройка не нужна. Выбирайте непустые имена, которые не совпадают со стандартными полями объекта и другими ключами даже без учёта регистра.
+
+Для собственного типа зарегистрируйте преобразование в поддерживаемое значение и обратно. Например, для `public readonly record struct Beacon(int Channel)`:
+
+```csharp
+var parent = new BattleScopeParent("beacons/1", scope =>
+{
+    scope.RegisterParameter<Beacon>("beacon", b => b.Channel,
+        value => new Beacon((int)value), version: "1");
+    scope.RegisterTransientProperty("LocalSensor");
+});
+// В команде: item.SetValue("Destination", new Beacon(7));
+```
+
+Передайте `parent` в `new Battle(parent, config)` или `Program.Build(args, scopeParent: parent)` на каждом узле. Кодек выбирается по точному типу значения. Пара `propertyTypeId` (по умолчанию имя кодека) и `version` (по умолчанию `"1"`) должна однозначно задавать формат. Если имена параметров команд повторяются, укажите разные `propertyTypeId`. При несовместимом изменении обновите версию. Кодеки должны быть потокобезопасными и проверять входные данные. Для транзакций используйте неизменяемые значения и заменяйте их через `SetValue`.
+
+`LocalSensor` исключён из снимков и сохраняемого журнала. Получайте такие зависимости через IoC на узле исполнения. Неизвестный тип вызывает ошибку сохранения с именем свойства. Если кодек отсутствует на принимающем узле или версия не подходит, перенос прерывается до смены владельца. Старые снимки без `properties` читаются как прежде. Дополнительные свойства входят в состояние сервера; формат сообщений игрокам сохранён. Примеры: [тесты сериализации](tests/SpaceBattle.UnitTests/GameItemSerializationTests.cs) и [перенос между узлами](tests/SpaceBattle.UnitTests/MigrationComponentTests.cs).
+
 ## Сквозной сценарий и демонстрация на защите
 
 Точная команда запуска сквозного сценария полного боя (регистрация и вход двух игроков, загрузка и допуск C#/.NET-программ, выбор правил, подбор, запуск закреплённых версий, бой через очередь приказов до заранее известного результата, статистика, история, пересчёт Elo и наблюдение):

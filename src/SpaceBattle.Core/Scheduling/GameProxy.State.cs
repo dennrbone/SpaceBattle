@@ -212,8 +212,18 @@ public sealed partial class GameProxy
 
     private async Task PersistPublicationAsync(PendingPublication pending)
     {
-        var progress = CaptureProgress();
-        var saved = await persistProgress!(progress).ConfigureAwait(false);
+        BattleProgress? progress;
+        try
+        {
+            progress = CaptureProgress();
+        }
+        catch (InvalidDataException)
+        {
+            // Keep the publication pending like a failed write. A checkpoint can still freeze
+            // the battle and report the property error; shutdown can detach the last durable state.
+            progress = null;
+        }
+        var saved = progress is not null && await persistProgress!(progress).ConfigureAwait(false);
         if (!saved)
             await Task.Delay(50).ConfigureAwait(false);
 
@@ -222,7 +232,7 @@ public sealed partial class GameProxy
             running = false;
             if (saved)
             {
-                MarkProgressSaved(progress);
+                MarkProgressSaved(progress!);
                 publication = null;
                 if (pending.Request is null)
                     committedFinish = true;

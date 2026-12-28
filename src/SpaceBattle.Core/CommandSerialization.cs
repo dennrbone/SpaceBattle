@@ -5,6 +5,48 @@ namespace SpaceBattle.Core;
 
 public sealed record SerializedValue(string Type, JsonElement Data)
 {
+    private const string CodecPrefix = "codec:";
+    private sealed record EncodedProperty(string Version, SerializedValue Value);
+
+    // Command signatures supply the type of an argument. GameItem keys have no fixed signature,
+    // so a custom value carries its portable codec ID and version alongside the encoded data.
+    internal static SerializedValue FromProperty(BattleScope scope, string key, object value)
+    {
+        try
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            if (!scope.Codecs.TryGetValue(value.GetType(), out var codec))
+                return FromObject(value);
+            scope.RequirePropertyCodec(codec.PropertyTypeId, codec.Version);
+            var encoded = new EncodedProperty(codec.Version, FromObject(codec.Encode(value)));
+            return new(CodecPrefix + codec.PropertyTypeId, JsonSerializer.SerializeToElement(encoded, GameState.Json));
+        }
+        catch (Exception error)
+        {
+            throw new InvalidDataException($"Cannot save property '{key}'. Check its type and registered codec: {error.Message}", error);
+        }
+    }
+
+    internal object ToProperty(BattleScope scope, string key)
+    {
+        GameState.Require(!scope.IsTransientProperty(key), $"Unexpected transient property '{key}'.");
+        try
+        {
+            if (Type?.StartsWith(CodecPrefix, StringComparison.Ordinal) != true)
+                return ToObject();
+            var encoded = Data.Deserialize<EncodedProperty>(GameState.Json);
+            GameState.Require(encoded?.Value is not null, "Missing encoded property value.");
+            var codec = scope.RequirePropertyCodec(Type[CodecPrefix.Length..], encoded.Version);
+            var decoded = codec.Decode(encoded.Value.ToObject());
+            GameState.Require(decoded?.GetType() == codec.ValueType, $"Invalid result from codec '{codec.PropertyTypeId}'.");
+            return decoded!;
+        }
+        catch (Exception error)
+        {
+            throw new InvalidDataException($"Cannot restore property '{key}': {error.Message}", error);
+        }
+    }
+
     public static SerializedValue FromObject(object value)
     {
         ArgumentNullException.ThrowIfNull(value);

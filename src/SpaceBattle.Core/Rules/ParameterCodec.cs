@@ -1,8 +1,23 @@
 namespace SpaceBattle.Core;
 
-/// <summary>Maps a command argument to a named portable value in a queue snapshot.</summary>
-internal sealed record ParameterCodec(string Name, Func<object, object> Encode, Func<object, object> Decode)
+/// <summary>Maps a command argument or object property to a portable value.</summary>
+internal sealed record ParameterCodec(Type ValueType, string Name, string PropertyTypeId, string Version,
+    Func<object, object> Encode, Func<object, object> Decode)
 {
+    // A command parameter registration must not opt process-local services into object snapshots.
+    private static readonly Type[] RuntimeTypes =
+    [
+        typeof(ICommand), typeof(IGameItem), typeof(Delegate), typeof(BattleScope),
+        typeof(BattleScopeParent), typeof(GameTransactionManager), typeof(Thread), typeof(Task),
+        typeof(Lock), typeof(WaitHandle), typeof(SemaphoreSlim), typeof(ReaderWriterLockSlim),
+        typeof(Stream)
+    ];
+
+    internal bool CanPersistProperty { get; } =
+        ValueType != typeof(object) && !RuntimeTypes.Any(t => t.IsAssignableFrom(ValueType)) &&
+        !ValueType.GetInterfaces().Any(contract => contract.IsDefined(typeof(GenerateAdapterAttribute), false) ||
+            contract.GetMethods().Any(method => method.ReturnType.IsDefined(typeof(GenerateAdapterAttribute), false)));
+
     internal static string PositionalName(int index) => $"arg{index}";
 
     // Walk parameters in signature order, excluding game objects. Preserve every unambiguous legacy key.

@@ -13,6 +13,7 @@ public sealed record GameState(int Version, int BattleId, int Player1Id, int Pla
     public static JsonSerializerOptions Json { get; } = new(JsonSerializerDefaults.Web)
     {
         RespectRequiredConstructorParameters = true,
+        AllowDuplicateProperties = false,
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         Converters = { new JsonStringEnumConverter(allowIntegerValues: false) }
     };
@@ -157,8 +158,20 @@ public sealed record BattleState(BattleConfig Config, string[] CollisionStrategy
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] TransactionState? Transactions = null);
 
 public sealed record ShipState(int Id, int PlayerId, Vector2D Position, double Direction, double Speed,
-    double BaseDirection, int DirectionStep, int Fuel, int Rockets, bool IsTanker, bool IsActive, PendingRocket? PendingRocket);
+    double BaseDirection, int DirectionStep, int Fuel, int Rockets, bool IsTanker, bool IsActive, PendingRocket? PendingRocket)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, SerializedValue>? Properties { get; init; }
+}
 
-public sealed record RocketState(int Id, int OwnerPlayerId, Vector2D Position, double Direction, double Speed);
+public sealed record RocketState(int Id, int OwnerPlayerId, Vector2D Position, double Direction, double Speed)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, SerializedValue>? Properties { get; init; }
+}
 
-public sealed record MeteoriteState(int Id, Vector2D Position, double Direction, double Speed);
+public sealed record MeteoriteState(int Id, Vector2D Position, double Direction, double Speed)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, SerializedValue>? Properties { get; init; }
+}

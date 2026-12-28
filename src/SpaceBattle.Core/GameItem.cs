@@ -6,6 +6,8 @@ public sealed class GameItem(string? id = null) : IGameItem
 
     public string? Id { get; } = id;
 
+    internal Dictionary<string, object>.KeyCollection PropertyKeys => values.Keys;
+
     public object GetValue(string key) => values[key];
 
     internal bool TryGetValue(string key, out object? value) => values.TryGetValue(key, out value);

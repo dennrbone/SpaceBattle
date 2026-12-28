@@ -29,7 +29,7 @@ public sealed partial class Battle
 
     internal BattleFrame CaptureFrame(int fromEvent, long afterTransactionId = 0)
     {
-        var transactions = scope.Transactions.Capture(afterTransactionId);
+        var transactions = scope.Transactions.Capture(scope, afterTransactionId);
         var serializedQueue = CommandGraphSerializer.Serialize(this, commandQueue);
         var legacyOrders = commandQueue
             .Select(command => GetCommandDescriptor(command).SourceOrder)
@@ -41,11 +41,14 @@ public sealed partial class Battle
             ships.Values.Select(ship => new ShipState(ship.Id, ship.PlayerId, ship.Position, ship.Direction,
                 (double)ship.Item.GetValue("Speed"), (double)ship.Item.GetValue("BaseDirection"),
                 (int)ship.Item.GetValue("DirectionStep"), ship.Fuel, ship.Rockets, ship.IsTanker, ship.IsActive,
-                ((GameItem)ship.Item).TryGetValue("PendingRocket", out var pending) ? (PendingRocket?)pending : null)).ToArray(),
+                ((GameItem)ship.Item).TryGetValue("PendingRocket", out var pending) ? (PendingRocket?)pending : null)
+                { Properties = GameItemProperties.Ship.Capture(ship.Item, scope) }).ToArray(),
             rockets.Select(rocket => new RocketState(rocket.Id, rocket.OwnerPlayerId, rocket.Position,
-                rocket.Direction, (double)rocket.Item.GetValue("Speed"))).ToArray(),
+                rocket.Direction, (double)rocket.Item.GetValue("Speed"))
+                { Properties = GameItemProperties.Rocket.Capture(rocket.Item, scope) }).ToArray(),
             meteorites.Select(meteorite => new MeteoriteState(meteorite.Id, meteorite.Position,
-                meteorite.Direction, (double)meteorite.Item.GetValue("Speed"))).ToArray(),
+                meteorite.Direction, (double)meteorite.Item.GetValue("Speed"))
+                { Properties = GameItemProperties.Meteorite.Capture(meteorite.Item, scope) }).ToArray(),
             legacyOrders, events.GetRange(fromEvent, events.Count - fromEvent).ToArray(),
             serializedQueue, transactions);
     }
@@ -112,6 +115,7 @@ public sealed partial class Battle
             ship.Item.SetValue("Direction", saved.Direction);
             if (saved.PendingRocket is { } pending)
                 ship.Item.SetValue("PendingRocket", pending);
+            GameItemProperties.Ship.Restore(ship.Item, battle.scope, saved.Properties);
             battle.ships.Add(ship.Id, ship);
         }
 
@@ -120,13 +124,17 @@ public sealed partial class Battle
         {
             GameState.Require(saved is not null, "Missing rocket state.");
             ValidateMovingObject(saved.Id, saved.Position, saved.Direction, saved.Speed);
-            battle.rockets.Add(new Rocket(battle.scope, saved.Id, saved.OwnerPlayerId, saved.Position, saved.Direction, saved.Speed));
+            var rocket = new Rocket(battle.scope, saved.Id, saved.OwnerPlayerId, saved.Position, saved.Direction, saved.Speed);
+            GameItemProperties.Rocket.Restore(rocket.Item, battle.scope, saved.Properties);
+            battle.rockets.Add(rocket);
         }
         foreach (var saved in state.Meteorites!)
         {
             GameState.Require(saved is not null, "Missing meteorite state.");
             ValidateMovingObject(saved.Id, saved.Position, saved.Direction, saved.Speed);
-            battle.meteorites.Add(new Meteorite(battle.scope, saved.Id, saved.Position, saved.Direction, saved.Speed));
+            var meteorite = new Meteorite(battle.scope, saved.Id, saved.Position, saved.Direction, saved.Speed);
+            GameItemProperties.Meteorite.Restore(meteorite.Item, battle.scope, saved.Properties);
+            battle.meteorites.Add(meteorite);
         }
 
         var restoredOrders = new List<BattleOrder>(state.Orders!.Length);
@@ -148,7 +156,7 @@ public sealed partial class Battle
         }
 
         if (state.Transactions is { } transactions)
-            battle.scope.Transactions.Restore(transactions);
+            battle.scope.Transactions.Restore(battle.scope, transactions);
 
         battle.events.Clear();
         foreach (var entry in state.Events!)

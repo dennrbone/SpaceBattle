@@ -487,23 +487,23 @@ public sealed class GameTransactionManager
         }
     }
 
-    internal TransactionState Capture(long afterTransactionId = 0)
+    internal TransactionState Capture(BattleScope scope, long afterTransactionId)
     {
         if (HasActiveTransactions)
             throw new InvalidOperationException("Cannot capture battle state while game transactions are active.");
 
         var entries = ChangeLog.Entries
-            .Where(entry => entry.TransactionId > afterTransactionId)
+            .Where(entry => entry.TransactionId > afterTransactionId && !scope.IsTransientProperty(entry.PropertyKey))
             .Select(entry => new TransactionChangeState(
                 entry.TransactionId,
                 entry.ObjectId,
                 entry.PropertyKey,
-                SerializedValue.FromObject(entry.NewValue)))
+                SerializedValue.FromProperty(scope, entry.PropertyKey, entry.NewValue)))
             .ToArray();
         return new TransactionState(nextTransactionId, commitSequence, entries);
     }
 
-    internal void Restore(TransactionState state)
+    internal void Restore(BattleScope scope, TransactionState state)
     {
         GameState.Require(state.LastTransactionId >= 0 && state.CommitSequence >= 0 && state.ChangeLog is not null,
             "Invalid transaction state.");
@@ -521,7 +521,7 @@ public sealed class GameTransactionManager
                 entry!.TransactionId,
                 entry.ObjectId,
                 entry.PropertyKey,
-                entry.NewValue!.ToObject()));
+                entry.NewValue!.ToProperty(scope, entry.PropertyKey)));
         }
 
         nextTransactionId = state.LastTransactionId;
