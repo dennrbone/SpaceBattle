@@ -297,7 +297,7 @@ public sealed partial class BattleSchedulerTests
             scheduler.StartBattle(3, 1, 2, third);
             try
             {
-                await thirdTick.Entered; // router has already scheduled B ahead of A's next tick
+                await thirdTick.Entered; // B is already scheduled ahead of A's next tick
                 Assert.Equal(new (int, int, string?)[] { (1, 1, "Battle worker 0"), (3, 1, "Battle worker 1") }, sequence.ToArray());
             }
             finally
@@ -456,14 +456,9 @@ public sealed partial class BattleSchedulerTests
     public async Task DeliveredAndTransferBufferedPacketsKeepTheirAcceptanceOrder()
     {
         var sink = new SnapshotSink();
-        var routed = Channel.CreateUnbounded<bool>();
-        using var source = new BattleDispatchThread("source", game => game.RunQuantum());
-        using var destination = new BattleDispatchThread("destination", game => game.RunQuantum());
-        using var router = new BattleDispatchThread("router", game =>
-        {
-            game.Route();
-            routed.Writer.TryWrite(true);
-        });
+        using var source = new BattleDispatchThread("source");
+        using var destination = new BattleDispatchThread("destination");
+        using var router = new BattleDispatchThread("router");
         var battle = CreateBattle();
         var boundary = new TickGate(battle, 1);
         var commands = new ConcurrentQueue<(int?, int?, string?)>();
@@ -472,19 +467,17 @@ public sealed partial class BattleSchedulerTests
             if (e.Kind == BattleEventKind.ShipPositionChanged)
                 commands.Enqueue((e.PlayerId, e.ShipId, Thread.CurrentThread.Name));
         };
-        var proxy = new GameProxy(1, 1, 2, battle, source, TestServices(router, sink, source, destination), 2);
+        var proxy = new GameProxy(1, 1, 2, battle, source, TestServices(router, sink, source, destination), 1);
         proxy.Start();
         try
         {
             await sink.Next(1);
             await boundary.Entered;
-            await Routed(); // initial registration
             Assert.Equal(ReplyReceipt.Accepted, proxy.Receive(1, 0, Guid.NewGuid(), [BattleOrder.Move(1, 10)], out _));
-            await Routed(); // first packet has been delivered to the owner mailbox
+            // With capacity one the second packet can only fit if the first reached the mailbox.
             var transfer = proxy.MoveToAsync(1);
-            await Routed();
             Assert.Equal(ReplyReceipt.Accepted, proxy.Receive(2, 0, Guid.NewGuid(), [BattleOrder.Move(2, 20)], out _));
-            await Routed(); // second packet is still buffered because the source hasn't yielded
+            Assert.Equal(0, router.QueueLength);
             Assert.Empty(commands);
             Assert.False(transfer.IsCompleted);
             boundary.Release();
@@ -497,56 +490,38 @@ public sealed partial class BattleSchedulerTests
             boundary.Release();
             await proxy.StopAsync().WaitAsync(Timeout);
         }
-
-        Task<bool> Routed() => routed.Reader.ReadAsync().AsTask().WaitAsync(Timeout);
     }
 
     [Fact]
     public async Task ReadyTokenYieldsToAnInTransitPacketAndStaleRouteCannotRestartStoppedBattle()
     {
-        var sink = new SnapshotSink();
         var beforeSecondQuantum = new Checkpoint();
         var beforeDelivery = new Checkpoint();
         var beforeStopRoute = new Checkpoint();
         var yielded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var quanta = 0;
-        var routes = 0;
-        using var worker = new BattleDispatchThread("worker", game =>
+        using var source = new BattleDispatchThread("source");
+        using var worker = new BattleDispatchThread("worker");
+        using var router = new BattleDispatchThread("router");
+        var sink = new SnapshotSink(request =>
         {
-            if (++quanta == 2)
-            {
-                beforeSecondQuantum.Hold();
-                game.RunQuantum();
-                yielded.SetResult();
-            }
-            else
-            {
-                game.RunQuantum();
-            }
-        });
-        using var router = new BattleDispatchThread("router", game =>
-        {
-            switch (++routes)
-            {
-                case 2:
-                    beforeDelivery.Hold();
-                    break;
-                case 3:
-                    beforeStopRoute.Hold();
-                    break;
-            }
-            game.Route();
+            if (request.Snapshot.Step == 0)
+                worker.Post(new ActionCommand(beforeSecondQuantum.Hold));
         });
         var battle = CreateBattle();
         var tick = new TickGate(battle, 2);
-        var proxy = new GameProxy(1, 1, 2, battle, worker, TestServices(router, sink, worker), 2);
-        proxy.Start();
+        var proxy = new GameProxy(1, 1, 2, battle, source, TestServices(router, sink, source, worker), 2);
+        await proxy.FreezeAsync().WaitAsync(Timeout);
+        Assert.True(await proxy.MoveToAsync(1).WaitAsync(Timeout));
+        proxy.Resume();
         try
         {
             await beforeSecondQuantum.Entered;
+            router.Post(new ActionCommand(beforeDelivery.Hold));
             Assert.Equal(ReplyReceipt.Accepted, proxy.Receive(1, 0, Guid.NewGuid(), [BattleOrder.Move(1, 10)], out _));
             await beforeDelivery.Entered;
             Assert.Equal(ReplyReceipt.Accepted, proxy.Receive(2, 0, Guid.NewGuid(), [], out _));
+            Assert.Equal(1, router.QueueLength);
+            worker.Post(new ActionCommand(() => yielded.SetResult()));
             beforeSecondQuantum.Release();
             await yielded.Task.WaitAsync(Timeout);
             Assert.Equal(0, battle.Step);
@@ -557,10 +532,17 @@ public sealed partial class BattleSchedulerTests
             Assert.Equal(1, next.Step);
             Assert.Equal(new Vector2D(2, 1), next.Ships[0].Position);
             await tick.Entered;
+            router.Post(new ActionCommand(beforeStopRoute.Hold));
+            router.Post(proxy.Forwarder!); // delayed delivery notification from the old route
             var stop = proxy.StopAsync();
             await beforeStopRoute.Entered;
             tick.Release();
             Assert.Equal(2, (await stop.WaitAsync(Timeout)).Step);
+            beforeStopRoute.Release();
+            var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            router.Post(new ActionCommand(() => drained.SetResult()));
+            await drained.Task.WaitAsync(Timeout);
+            Assert.Equal(0, worker.QueueLength);
         }
         finally
         {
@@ -795,7 +777,7 @@ public sealed partial class BattleSchedulerTests
 
     private static BattleScheduleServices TestServices(BattleDispatchThread router, SnapshotSink sink,
         params BattleDispatchThread[] workers) =>
-        new(router, sink, TimeProvider.System, TimeSpan.FromMinutes(1),
+        new(new Lazy<BattleDispatchThread>(router), sink, TimeProvider.System, TimeSpan.FromMinutes(1),
             (game, id) => game.MoveToAsync(workers[id]), (_, _) => { });
 
     private sealed class TickGate
@@ -832,11 +814,15 @@ public sealed partial class BattleSchedulerTests
         public void Release() => released.TrySetResult();
     }
 
-    private sealed class SnapshotSink : IBattleSnapshotSink
+    private sealed class SnapshotSink(Action<BattleSnapshotRequest>? onPublish = null) : IBattleSnapshotSink
     {
         private readonly ConcurrentDictionary<int, Channel<BattleSnapshotRequest>> battles = new();
 
-        public void Enqueue(BattleSnapshotRequest request) => ForBattle(request.BattleId).Writer.TryWrite(request);
+        public void Enqueue(BattleSnapshotRequest request)
+        {
+            onPublish?.Invoke(request);
+            ForBattle(request.BattleId).Writer.TryWrite(request);
+        }
 
         public Task<BattleSnapshotRequest> Next(int battle) =>
             ForBattle(battle).Reader.ReadAsync().AsTask().WaitAsync(Timeout);

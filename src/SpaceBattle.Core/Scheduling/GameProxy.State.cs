@@ -315,7 +315,7 @@ public sealed partial class GameProxy
         if (frozenWait is { } remaining && !Stopping)
             StartWait(remaining);
         frozenWait = null;
-        RequestRoute();
+        ScheduleReady();
     }
 
     internal void Detach()
@@ -327,6 +327,7 @@ public sealed partial class GameProxy
             CancelTransfer();
             services = null;
             owner = null;
+            forwarder = null;
             cycle = null;
             openRequest = null;
             incoming.Clear();

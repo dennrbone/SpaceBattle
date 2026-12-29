@@ -5,17 +5,17 @@ namespace SpaceBattle.Core;
 internal sealed class BattleDispatchThread : IDisposable
 {
     // At most one outstanding notification per battle on this queue. Packet capacity is enforced by GameProxy.
-    private readonly ConcurrentQueue<GameProxy> tokens = new();
-    private readonly BlockingCollection<GameProxy> ready;
+    private readonly ConcurrentQueue<ICommand> tokens = new();
+    private readonly BlockingCollection<ICommand> ready;
     private readonly Thread thread;
 
-    public BattleDispatchThread(string name, Action<GameProxy> dispatch)
+    public BattleDispatchThread(string name)
     {
-        ready = new BlockingCollection<GameProxy>(tokens);
+        ready = new BlockingCollection<ICommand>(tokens);
         thread = new Thread(() =>
         {
-            while (ready.TryTake(out var game, Timeout.Infinite))
-                dispatch(game);
+            while (ready.TryTake(out var command, Timeout.Infinite))
+                command.Execute();
         })
         {
             Name = name,
@@ -25,8 +25,9 @@ internal sealed class BattleDispatchThread : IDisposable
     }
 
     public int QueueLength => tokens.Count;
+    internal volatile bool Draining;
 
-    public void Post(GameProxy game) => ready.TryAdd(game);
+    public void Post(ICommand command) => ready.TryAdd(command);
 
     public void Dispose()
     {
