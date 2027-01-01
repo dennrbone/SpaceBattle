@@ -90,17 +90,27 @@ public static class Program
             clock, incomingCapacity, battleParent, closedBattleRetention, maxClosedBattles));
         if (migration is not null)
         {
-            builder.Services.AddSingleton(services => new BattleMigration(migration, services.GetRequiredService<BattleScheduler>(),
+            var description = ServerDescription.Create(migration.Node, workers, incomingCapacity, replyTimeout);
+            builder.Services.AddSingleton(services => new BattleMigration(migration, description, services.GetRequiredService<BattleScheduler>(),
                 snapshots, players, collisionStrategies, services.GetRequiredService<ILogger<BattleMigration>>()));
             builder.Services.AddHostedService(services => services.GetRequiredService<BattleMigration>());
         }
 
         var app = builder.Build();
         var scheduler = app.Services.GetRequiredService<BattleScheduler>();
-        var service = app.Services.GetService<BattleMigration>();
+        BattleMigration? service;
+        try
+        {
+            service = app.Services.GetService<BattleMigration>();
+            service?.LoadAsync().GetAwaiter().GetResult();
+        }
+        catch
+        {
+            app.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            throw;
+        }
         if (service is not null)
         {
-            service.LoadAsync().GetAwaiter().GetResult();
             scheduler.Receiver.UseDurableAdmission(service.ReceiveAsync);
             app.MapMigration(migration!, service, incomingCapacity, replyTimeout);
         }

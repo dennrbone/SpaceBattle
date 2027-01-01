@@ -53,7 +53,7 @@ internal static class MigrationEndpoints
                         id != ticket.BattleId || transferId != ticket.TransferId)
                         return Results.BadRequest();
 
-                    return Status(await service.IncomingAsync(operation, ticket, offer?.Snapshot));
+                    return Status(await service.IncomingAsync(operation, ticket, offer?.Snapshot, offer?.SourceDescription));
                 });
             });
     }
