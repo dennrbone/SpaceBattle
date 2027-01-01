@@ -8,7 +8,7 @@ public enum BattleEndReason
     Faulted
 }
 
-internal sealed record BattleScheduleServices(BattleDispatchThread Router, IBattleSnapshotSink Snapshots,
+internal sealed record BattleScheduleServices(Lazy<BattleDispatchThread> Router, IBattleSnapshotSink Snapshots,
     TimeProvider Clock, TimeSpan ReplyTimeout, Func<GameProxy, int, Task<bool>> RequestMove,
     Action<int, BattleReceipts> RememberClosed);
 
@@ -29,8 +29,10 @@ public sealed partial class GameProxy
     private ITimer? waitingTimer;
     private long waitingSince;
     private int completedStep;
-    private bool routeQueued;
+    private readonly BattleTurn turn;
+    private ForwardingProxy? forwarder;
     private bool queued;
+    private bool finishing;
     private bool running;
     private BattleEndReason? endReason;
 
@@ -38,6 +40,7 @@ public sealed partial class GameProxy
         BattleScheduleServices services, int pendingPacketCapacity)
     {
         this.battleId = battleId;
+        turn = new BattleTurn(this);
         receipts = new BattleReceipts(player1Id, player2Id);
         this.owner = owner;
         this.services = services;
@@ -49,6 +52,8 @@ public sealed partial class GameProxy
     }
 
     public Task<BattleSnapshot> Completion => completion.Task;
+
+    internal ICommand? Forwarder => forwarder;
 
     public BattleEndReason? EndReason
     {
@@ -64,7 +69,7 @@ public sealed partial class GameProxy
     internal void Start()
     {
         lock (gate)
-            RequestRoute();
+            ScheduleReady();
     }
 
     internal bool IsParticipant(int playerId) => receipts.IsParticipant(playerId);
@@ -148,8 +153,16 @@ public sealed partial class GameProxy
             CancelWait();
             frozenWait = null;
         }
-        if (pause is null)
-            RequestRoute();
+        // A freeze or pending handoff retains the accepted suffix in Incoming.
+        if (pause is not null || transfer is not null)
+            return;
+        if (forwarder is null)
+        {
+            DeliverToOwner();
+            ScheduleReady();
+        }
+        else
+            forwarder.Signal();
     }
 
     /// <summary>Returns false if the battle closes, the worker retires, or another transfer is pending.</summary>
@@ -179,7 +192,7 @@ public sealed partial class GameProxy
             if (transfer?.Target == source)
             {
                 CancelTransfer();
-                RequestRoute();
+                ScheduleReady();
             }
             if (owner != source)
                 return;
@@ -200,8 +213,8 @@ public sealed partial class GameProxy
 
     private Task<bool> BeginTransfer(BattleDispatchThread target)
     {
-        transfer = new Transfer(target);
-        RequestRoute();
+        transfer = new Transfer(target, forwarder ?? new ForwardingProxy(this));
+        ScheduleReady();
         return transfer.Completion.Task;
     }
 
@@ -222,53 +235,22 @@ public sealed partial class GameProxy
     private void BeginStop(BattleEndReason reason)
     {
         StopAccepting(reason);
-        RequestRoute();
+        ScheduleReady();
     }
 
-    // All scheduling and admission state is protected by gate. Only the owner executes the core.
-    private void RequestRoute()
+    private void DeliverToOwner()
     {
-        if (routeQueued || services is null)
-            return;
-
-        routeQueued = true;
-        services!.Router.Post(this);
-    }
-
-    internal void Route()
-    {
-        lock (gate)
-        {
-            routeQueued = false;
-            if (services is null)
-                return;
-            if (transfer is { } move)
-            {
-                if (running || queued)
-                    return;
-
-                owner = move.Target;
-                transfer = null;
-                move.Completion.SetResult(true);
-            }
-
-            if (PauseAtBoundary())
-                return;
-
-            while (incoming.TryDequeue(out var packet))
-                mailbox.Enqueue(packet);
-
-            ScheduleReady();
-        }
+        while (incoming.TryDequeue(out var packet))
+            mailbox.Enqueue(packet);
     }
 
     private void ScheduleReady()
     {
         if (running || queued || services is null)
             return;
-        if (transfer is not null)
+        if (transfer is { } move)
         {
-            RequestRoute();
+            move.Proxy.Signal();
             return;
         }
         if (PauseAtBoundary() || PersistenceBlocked)
@@ -280,63 +262,39 @@ public sealed partial class GameProxy
         }
         if (incoming.Count != 0)
         {
-            // A route may already have yielded to the old owner, even if the transfer was just canceled.
-            RequestRoute();
-            return;
-        }
-        if (Stopping && mailbox.Count == 0 && !cycle!.HasPendingOrders)
-        {
-            if (persistProgress is not null && !committedFinish)
+            if (forwarder is not null)
             {
-                BeginPublication(new PendingPublication(null));
+                forwarder.Signal();
                 return;
             }
-            if (endReason == BattleEndReason.Faulted)
-            {
-                ReleaseBattle(null);
-                completion.SetException(commandFailure ?? new InvalidOperationException("The restored battle ended with a fault."));
-            }
-            else
-            {
-                var result = cycle.Battle.GetSnapshot();
-                ReleaseBattle(result);
-                completion.SetResult(result);
-            }
+            // Resuming an unmoved battle, or cancelling its first handoff.
+            DeliverToOwner();
+        }
+        finishing = Stopping && mailbox.Count == 0 && !cycle!.HasPendingOrders;
+        if (finishing && persistProgress is not null && !committedFinish)
+        {
+            BeginPublication(new PendingPublication(null));
             return;
         }
         if (!Stopping && !cycle!.IsReady)
             return;
 
         queued = true;
-        owner!.Post(this);
+        owner!.Post(turn);
     }
 
-    internal void RunQuantum()
+    private void FinishBattle()
     {
-        try
+        if (endReason == BattleEndReason.Faulted)
         {
-            // The queued token keeps the battle attached until the worker enters the quantum.
-            var scope = cycle!.Battle.Scope;
-            new InSeparateScopeCommand(scope, new ActionCommand(ExecuteQuantum)).Execute();
+            ReleaseBattle(null);
+            completion.SetException(commandFailure ?? new InvalidOperationException("The restored battle ended with a fault."));
         }
-        catch (Exception error)
+        else
         {
-            lock (gate)
-            {
-                running = false;
-                endReason = BattleEndReason.Faulted;
-                StopAccepting(BattleEndReason.Faulted);
-                incoming.Clear();
-                mailbox.Clear();
-                commandFailure = error;
-                if (persistProgress is not null)
-                    BeginPublication(new PendingPublication(null));
-                else
-                {
-                    ReleaseBattle(null);
-                    completion.SetException(error);
-                }
-            }
+            var result = cycle!.Battle.GetSnapshot();
+            ReleaseBattle(result);
+            completion.SetResult(result);
         }
     }
 
@@ -348,13 +306,15 @@ public sealed partial class GameProxy
         lock (gate)
         {
             queued = false;
+            running = true;
             if (transfer is not null || pause is not null || incoming.Count != 0)
+                return;
+            if (finishing)
             {
-                RequestRoute();
+                running = false;
+                FinishBattle();
                 return;
             }
-
-            running = true;
             active = cycle!;
             active.Battle.Scope.RefreshRegistrations();
             if (!Stopping && active.OpenStep is null)
@@ -364,13 +324,11 @@ public sealed partial class GameProxy
                 if (persistProgress is not null)
                 {
                     active.Open(snapshot.Step);
-                    BeginPublication(new PendingPublication(request));
+                    publication = new PendingPublication(request);
                     return;
                 }
                 PublishRequest(request);
                 active.Open(snapshot.Step);
-                running = false;
-                ScheduleReady();
                 return;
             }
 
@@ -391,8 +349,6 @@ public sealed partial class GameProxy
                 StopAccepting(BattleEndReason.Natural);
             else if (!Stopping && !active.IsReady)
                 StartWait();
-            running = false;
-            ScheduleReady();
         }
     }
 
@@ -455,13 +411,14 @@ public sealed partial class GameProxy
             cycle = null;
         pause?.TrySetResult();
         owner = null;
+        forwarder = null;
         var host = services!;
         Volatile.Write(ref services, null);
         host.RememberClosed(battleId, receipts);
         receipts.Finish(new BattleFinished(battleId, completedStep, snapshot, endReason!.Value));
     }
 
-    private sealed record Transfer(BattleDispatchThread Target)
+    private sealed record Transfer(BattleDispatchThread Target, ForwardingProxy Proxy)
     {
         public TaskCompletionSource<bool> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }

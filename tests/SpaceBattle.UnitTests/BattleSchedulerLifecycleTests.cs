@@ -306,27 +306,18 @@ public sealed partial class BattleSchedulerTests
         var clock = new ManualClock();
         var pauseReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var holdRoute = new Checkpoint();
-        var quanta = 0;
-        var routes = 0;
-        using var source = new BattleDispatchThread("source", game =>
-        {
-            game.RunQuantum();
-            if (++quanta == 11)
-                pauseReached.SetResult();
-        });
-        using var target = new BattleDispatchThread("target", game => game.RunQuantum());
-        using var router = new BattleDispatchThread("router", game =>
-        {
-            if (++routes == 2)
-                holdRoute.Hold();
-            game.Route();
-        });
-        var services = new BattleScheduleServices(router, sink, clock, ReplyTimeout,
+        var holdDrain = new Checkpoint();
+        using var source = new BattleDispatchThread("source");
+        using var target = new BattleDispatchThread("target");
+        using var router = new BattleDispatchThread("router");
+        var services = new BattleScheduleServices(new Lazy<BattleDispatchThread>(router), sink, clock, ReplyTimeout,
             (game, _) => game.MoveToAsync(target), (_, _) => { });
         var battle = CreateBattle(startAt: 100);
         var owner = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         battle.EventRecorded += e =>
         {
+            if (e.Kind == BattleEventKind.MeteoriteSpawned && battle.Step == 110)
+                source.Post(new ActionCommand(() => pauseReached.SetResult()));
             if (e.Kind == BattleEventKind.ShipPositionChanged)
                 owner.SetResult(Thread.CurrentThread.Name);
         };
@@ -336,14 +327,19 @@ public sealed partial class BattleSchedulerTests
         {
             await pauseReached.Task.WaitAsync(Timeout);
             Assert.Equal(100, (await sink.Next(1)).Snapshot.Step);
+            router.Post(new ActionCommand(holdRoute.Hold));
             var draining = game.VacateAsync(source, target);
             await holdRoute.Entered;
+            Assert.Equal(1, router.QueueLength);
             var id = Guid.NewGuid();
             Assert.Equal(ReplyReceipt.Accepted, game.Receive(1, 100, id, [BattleOrder.Move(1, 10)], out _));
+            // Cancelling the first handoff restores direct delivery even while the router is blocked.
+            source.Post(new ActionCommand(holdDrain.Hold));
+            await holdDrain.Entered;
             clock.Advance(ReplyTimeout)();
             Assert.False(draining.IsCompleted);
             Assert.Equal(ReplyReceipt.BattleClosed, game.Receive(2, 100, Guid.NewGuid(), [], out _));
-            holdRoute.Release();
+            holdDrain.Release();
 
             await draining.WaitAsync(Timeout);
             Assert.Equal("source", await owner.Task.WaitAsync(Timeout));
@@ -353,6 +349,7 @@ public sealed partial class BattleSchedulerTests
         }
         finally
         {
+            holdDrain.Release();
             holdRoute.Release();
             await game.StopAsync().WaitAsync(Timeout);
         }

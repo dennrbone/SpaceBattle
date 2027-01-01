@@ -12,7 +12,7 @@ public sealed class BattleScheduler : IDisposable
     private readonly SemaphoreSlim retirement = new(1, 1);
     private readonly ConcurrentDictionary<int, GameProxy> games = new();
     private readonly ClosedBattleHistory closed;
-    private readonly BattleDispatchThread router;
+    internal Lazy<BattleDispatchThread> Router { get; } = new(() => new BattleDispatchThread("Battle router"));
     private readonly SortedDictionary<int, Worker> workers = new();
     private readonly BattleScheduleServices services;
     private readonly int pendingPacketCapacity;
@@ -48,8 +48,7 @@ public sealed class BattleScheduler : IDisposable
         ScopeParent = scopeParent ?? BattleScopeParent.Default;
         closed = new ClosedBattleHistory(timeProvider, retention, maxClosedBattles);
         Receiver = new Receiver(games, closed);
-        router = new BattleDispatchThread("Battle router", game => game.Route());
-        services = new BattleScheduleServices(router, snapshots, timeProvider, replyTimeout, MoveBattleAsync, RememberClosed);
+        services = new BattleScheduleServices(Router, snapshots, timeProvider, replyTimeout, MoveBattleAsync, RememberClosed);
         for (var index = 0; index < workerCount; index++)
             CreateWorker();
     }
@@ -141,7 +140,7 @@ public sealed class BattleScheduler : IDisposable
     {
         var id = nextWorkerId;
         nextWorkerId = checked(id + 1);
-        workers.Add(id, new Worker(new BattleDispatchThread($"Battle worker {id}", game => game.RunQuantum())));
+        workers.Add(id, new Worker(new BattleDispatchThread($"Battle worker {id}")));
         return id;
     }
 
@@ -243,7 +242,8 @@ public sealed class BattleScheduler : IDisposable
         retirement.Wait();
         try
         {
-            router.Dispose();
+            if (Router.IsValueCreated)
+                Router.Value.Dispose();
             foreach (var worker in workers.Values)
                 worker.Dispatch.Dispose();
             lock (lifecycle)
@@ -270,6 +270,10 @@ public sealed class BattleScheduler : IDisposable
 
     private sealed record Worker(BattleDispatchThread Dispatch)
     {
-        public bool Draining { get; set; }
+        public bool Draining
+        {
+            get => Dispatch.Draining;
+            set => Dispatch.Draining = value;
+        }
     }
 }
