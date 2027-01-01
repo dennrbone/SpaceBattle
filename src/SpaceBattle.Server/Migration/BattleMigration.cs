@@ -12,6 +12,7 @@ internal sealed class BattleMigration : BackgroundService
     private readonly ConcurrentDictionary<int, Slot> games = new();
     private readonly ConcurrentDictionary<Guid, TransferTicket> tickets = new();
     private readonly MigrationOptions options;
+    private readonly ServerDescription description;
     private readonly BattleStore store;
     private readonly MigrationTransport transport;
     private readonly BattleScheduler scheduler;
@@ -20,17 +21,19 @@ internal sealed class BattleMigration : BackgroundService
     private readonly IReadOnlyDictionary<int, string> players;
     private readonly ILogger<BattleMigration> logger;
 
-    internal BattleMigration(MigrationOptions options, BattleScheduler scheduler, BattleAgentSnapshots snapshots,
+    internal BattleMigration(MigrationOptions options, ServerDescription description, BattleScheduler scheduler,
+        BattleAgentSnapshots snapshots,
         IReadOnlyDictionary<int, string> players, IReadOnlyDictionary<string, CollisionStrategyRegistration>? strategies,
         ILogger<BattleMigration> logger)
     {
         this.options = options;
+        this.description = description;
         this.scheduler = scheduler;
         this.snapshots = snapshots;
         this.players = players;
         this.strategies = strategies;
         this.logger = logger;
-        store = new BattleStore(options.Directory, options.Node);
+        store = new BattleStore(options.Directory, options.Node, description);
         transport = new MigrationTransport(options);
     }
 
@@ -266,7 +269,7 @@ internal sealed class BattleMigration : BackgroundService
         {
             try
             {
-                var staged = await transport.SendAsync("stage", ticket, new TransferOffer(ticket, initial));
+                var staged = await transport.SendAsync("stage", ticket, new TransferOffer(ticket, initial, description));
                 if (staged!.Phase != TransferPhase.Staged)
                     throw new InvalidOperationException("The target did not stage the battle.");
                 await ReleaseAsync(slot, ticket, initial);
@@ -295,7 +298,7 @@ internal sealed class BattleMigration : BackgroundService
             var final = game.CaptureState();
             Validate(final, ticket.BattleId);
             ValidateFinal(initial, final);
-            await SaveCheckpointAsync(slot, journal.Change(ticket, TransferPhase.Released) with
+            await SaveCheckpointAsync(slot, journal.Change(ticket, TransferPhase.Released, sourceDescription: description) with
             {
                 Ownership = LocalOwnership.Released,
                 Epoch = ticket.Epoch,
@@ -362,7 +365,11 @@ internal sealed class BattleMigration : BackgroundService
             {
                 var remote = await transport.SendAsync("status", ticket);
                 if (remote?.Phase == TransferPhase.Staged)
-                    remote = await transport.SendAsync("commit", ticket, new TransferOffer(ticket, final));
+                {
+                    // Replay the original offer metadata even after reconfiguration or a legacy restart.
+                    var source = journal.Find(ticket.TransferId)!.SourceDescription;
+                    remote = await transport.SendAsync("commit", ticket, new TransferOffer(ticket, final, source));
+                }
                 if (remote?.Phase != TransferPhase.Committed)
                     return;
 
@@ -384,11 +391,13 @@ internal sealed class BattleMigration : BackgroundService
         }
     }
 
-    internal async Task<MigrationResult?> IncomingAsync(string operation, TransferTicket ticket, GameState? state)
+    internal async Task<MigrationResult?> IncomingAsync(string operation, TransferTicket ticket, GameState? state,
+        ServerDescription? source = null)
     {
         if (ticket.BattleId <= 0 || ticket.TransferId == Guid.Empty || ticket.Target != options.Node ||
             ticket.Epoch <= 0 || !options.Peers.ContainsKey(ticket.Source))
             throw new InvalidDataException("Invalid transfer ticket.");
+        source?.Validate(ticket.Source);
 
         if (operation == "status")
         {
@@ -406,9 +415,20 @@ internal sealed class BattleMigration : BackgroundService
                 throw new InvalidOperationException("The local journal is unavailable.");
             var journal = slot.Journal ?? BattleJournal.Empty(ticket.BattleId);
             Reserve(ticket);
-            if (journal.Find(ticket.TransferId) is { } prior &&
-                (prior.Phase is TransferPhase.Committed or TransferPhase.Aborted || operation == "stage"))
-                return new MigrationResult(ticket, prior.Phase);
+            if (journal.Find(ticket.TransferId) is { } prior)
+            {
+                if (prior.Phase == TransferPhase.Committed && operation != "abort" && prior.SourceDescription != source)
+                    throw new InvalidDataException("The committed server description differs from the offer.");
+                if (prior.Phase is TransferPhase.Committed or TransferPhase.Aborted)
+                    return new MigrationResult(ticket, prior.Phase);
+                if (operation == "stage")
+                {
+                    var previous = journal.Staged!;
+                    if (previous.SourceDescription != source || !SameSnapshot(previous.Snapshot, state!))
+                        throw new InvalidDataException("The repeated offer differs from the staged transfer.");
+                    return new MigrationResult(ticket, prior.Phase);
+                }
+            }
 
             switch (operation)
             {
@@ -418,12 +438,17 @@ internal sealed class BattleMigration : BackgroundService
                         ticket.BattleId >> MigrationOptions.LocalIdBits != ticket.Source)
                         throw new InvalidOperationException("A local owner, reservation, or newer epoch already exists.");
                     Validate(state!, ticket.BattleId);
-                    await SaveAsync(slot, journal.Change(ticket, TransferPhase.Staged) with { Staged = new TransferOffer(ticket, state!) });
+                    await SaveAsync(slot, journal.Change(ticket, TransferPhase.Staged) with
+                    {
+                        Staged = new TransferOffer(ticket, state!, source)
+                    });
                     return new MigrationResult(ticket, TransferPhase.Staged);
 
                 case "commit":
                     if (journal.Staged is not { } staged || staged.Ticket != ticket)
                         throw new InvalidOperationException("The transfer is not staged.");
+                    if (staged.SourceDescription != source)
+                        throw new InvalidDataException("The server description changed after staging.");
                     Validate(state!, ticket.BattleId);
                     ValidateFinal(staged.Snapshot, state!);
                     if (journal.Ownership == LocalOwnership.Released)
@@ -431,7 +456,7 @@ internal sealed class BattleMigration : BackgroundService
                         // A subsequent handoff is possible only after the previous target committed.
                         journal = journal.Change(Current(journal), TransferPhase.Committed);
                     }
-                    await SaveCheckpointAsync(slot, journal.Change(ticket, TransferPhase.Committed) with
+                    await SaveCheckpointAsync(slot, journal.Change(ticket, TransferPhase.Committed, sourceDescription: source) with
                     {
                         Ownership = LocalOwnership.Owned,
                         CurrentTransfer = null,
@@ -480,10 +505,13 @@ internal sealed class BattleMigration : BackgroundService
             Cycle = final.Cycle with { RepliedPlayers = initial.Cycle.RepliedPlayers },
             WaitRemaining = initial.WaitRemaining
         };
-        if (!JsonSerializer.SerializeToUtf8Bytes(initial, BattleStore.Json)
-            .AsSpan().SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(normalized, BattleStore.Json)))
+        if (!SameSnapshot(initial, normalized))
             throw new InvalidDataException("Battle state changed while preparing the transfer.");
     }
+
+    private static bool SameSnapshot(GameState first, GameState second) =>
+        JsonSerializer.SerializeToUtf8Bytes(first, BattleStore.Json)
+            .AsSpan().SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(second, BattleStore.Json));
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {

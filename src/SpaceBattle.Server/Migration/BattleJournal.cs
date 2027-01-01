@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using SpaceBattle.Core;
 
 namespace SpaceBattle.Server;
@@ -9,7 +10,8 @@ internal enum TransferPhase { Preparing, Staged, Released, Committed, Aborted }
 
 internal sealed record TransferTicket(Guid TransferId, int BattleId, int Source, int Target, long Epoch);
 
-internal sealed record TransferEntry(TransferTicket Ticket, TransferPhase Phase, bool AbortDelivered = false);
+internal sealed record TransferEntry(TransferTicket Ticket, TransferPhase Phase, bool AbortDelivered = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ServerDescription? SourceDescription = null);
 
 internal sealed record BattleJournal(int Version, int BattleId, long Epoch, LocalOwnership Ownership,
     Guid? CurrentTransfer, GameState? Snapshot, TransferEntry[] Transfers, TransferOffer? Staged, long ProgressSequence = 0)
@@ -20,10 +22,11 @@ internal sealed record BattleJournal(int Version, int BattleId, long Epoch, Loca
 
     internal TransferEntry? Find(Guid id) => Array.Find(Transfers, entry => entry.Ticket.TransferId == id);
 
-    internal BattleJournal Change(TransferTicket ticket, TransferPhase phase, bool abortDelivered = false) => this with
+    internal BattleJournal Change(TransferTicket ticket, TransferPhase phase, bool abortDelivered = false,
+        ServerDescription? sourceDescription = null) => this with
     {
         Transfers = [.. Transfers.Where(entry => entry.Ticket.TransferId != ticket.TransferId),
-            new TransferEntry(ticket, phase, abortDelivered)]
+            new TransferEntry(ticket, phase, abortDelivered, sourceDescription)]
     };
 
     internal void Validate(int id, int node)
@@ -41,6 +44,9 @@ internal sealed record BattleJournal(int Version, int BattleId, long Epoch, Loca
                 ticket.Epoch <= 0 || ticket.Source == ticket.Target || (ticket.Source != node && ticket.Target != node) ||
                 !Enum.IsDefined(entry.Phase) || !ids.Add(ticket.TransferId))
                 throw new InvalidDataException("Invalid transfer history.");
+            if (entry.Phase == TransferPhase.Staged && Staged is null)
+                throw new InvalidDataException("Missing staged transfer offer.");
+            entry.SourceDescription?.Validate(ticket.Source);
         }
 
         if (Staged is { } stage && (stage.Ticket is null || stage.Snapshot is null || stage.Snapshot.BattleId != id ||
@@ -48,6 +54,7 @@ internal sealed record BattleJournal(int Version, int BattleId, long Epoch, Loca
             Find(stage.Ticket.TransferId) is not { Phase: TransferPhase.Staged } pending || pending.Ticket != stage.Ticket ||
             Ownership is LocalOwnership.Owned or LocalOwnership.Preparing))
             throw new InvalidDataException("Invalid staged transfer.");
+        Staged?.SourceDescription?.Validate(Staged.Ticket.Source);
 
         if (Ownership is LocalOwnership.Owned or LocalOwnership.Vacant)
         {
@@ -69,7 +76,8 @@ internal sealed record BattleJournal(int Version, int BattleId, long Epoch, Loca
     }
 }
 
-internal sealed record TransferOffer(TransferTicket Ticket, GameState Snapshot);
+internal sealed record TransferOffer(TransferTicket Ticket, GameState Snapshot,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ServerDescription? SourceDescription = null);
 internal sealed record MoveBattleRequest(int Target, Guid TransferId);
 internal sealed record StartBattleRequest(int Player1Id, int Player2Id, BattleConfig Config);
 internal sealed record MigrationResult(TransferTicket Ticket, TransferPhase Phase, double? PauseMilliseconds = null);
@@ -82,7 +90,7 @@ internal sealed class BattleStore : IDisposable
 
     internal long BytesWritten => Interlocked.Read(ref bytesWritten);
 
-    internal BattleStore(string directory, int node)
+    internal BattleStore(string directory, int node, ServerDescription? description = null)
     {
         this.directory = Path.GetFullPath(directory);
         Directory.CreateDirectory(this.directory);
@@ -91,14 +99,18 @@ internal sealed class BattleStore : IDisposable
         {
             using var reader = new StreamReader(lease, leaveOpen: true);
             var identity = reader.ReadToEnd();
+            var expected = node.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (identity.Length != 0 && identity != expected)
+                throw new InvalidOperationException("The state directory belongs to another node.");
+
+            if (description is not null)
+                UpdateDescription(node, description);
             if (identity.Length == 0)
             {
-                var data = System.Text.Encoding.UTF8.GetBytes(node.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                var data = System.Text.Encoding.UTF8.GetBytes(expected);
                 lease.Write(data);
                 lease.Flush(flushToDisk: true);
             }
-            else if (identity != node.ToString(System.Globalization.CultureInfo.InvariantCulture))
-                throw new InvalidOperationException("The state directory belongs to another node.");
         }
         catch
         {
@@ -107,6 +119,46 @@ internal sealed class BattleStore : IDisposable
         }
     }
 
+    private void UpdateDescription(int node, ServerDescription current)
+    {
+        current.Validate(node);
+        var path = Path.Combine(directory, "server.json");
+        ServerDescription? saved;
+        try
+        {
+            saved = JsonSerializer.Deserialize<ServerDescription>(File.ReadAllBytes(path), Json)
+                ?? throw new InvalidDataException("Empty server.json.");
+            saved.Validate(node);
+        }
+        catch (FileNotFoundException)
+        {
+            // Legacy or new directory. Never replace a file we have not read.
+            saved = null;
+        }
+        catch (JsonException)
+        {
+            throw new InvalidDataException("Malformed server.json. Check the server description fields.");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            throw new IOException("Unable to read server.json.");
+        }
+
+        if (saved == current)
+            return;
+        try
+        {
+            WriteAtomicallyAsync(path, path + $".{Guid.NewGuid():N}.tmp",
+                stream => JsonSerializer.SerializeAsync(stream, current, Json), overwrite: saved is not null)
+                .GetAwaiter().GetResult();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            throw new IOException("Unable to write server.json.");
+        }
+    }
+
+    // Only numeric names are battle journals. In particular, never open server.json as a checkpoint.
     internal IEnumerable<int> BattleIds() => Directory.EnumerateFiles(directory, "*.json")
         .Select(path => int.TryParse(Path.GetFileNameWithoutExtension(path), out var id) ? id : 0).Where(id => id > 0);
 
